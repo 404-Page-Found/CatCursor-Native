@@ -1,6 +1,10 @@
-# 猫猫光标 · CatCursor Native（极低占用原生版）
+# 猫猫光标 · CatCursor Native（极低占用 Windows 桌面宠物 / 原生光标版）
 
-参考开源项目 [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor)（MIT License），使用 **纯原生 C++20 + Win32 API + 自研解析抗锯齿 2D 矢量光栅化引擎** 完全重写，**彻底移除了原版的 .NET 8 运行时、WPF 和 WebView2 (Chromium) 浏览器内核**。
+> Ultra-lightweight (~4 MB RAM, 0 MiB VRAM) native C++20 Win32 Windows desktop pet & animated cat cursor — zero .NET, zero WebView2, single portable executable.
+
+一款极低占用的 **Windows 桌宠 / 猫猫光标（桌面宠物）**原生软件。参考开源项目 [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor)（MIT License），使用 **纯原生 C++20 + Win32 API + 自研解析抗锯齿 2D 矢量光栅化引擎** 完全重写，**彻底移除了原版的 .NET 8 运行时、WPF 和 WebView2 (Chromium)  浏览器内核**。 
+
+📦 **下载绿色版**：前往仓库右侧 **Releases** 页面下载最新 `CatCursor-Native-v1.0.0.zip`，解压后双击 `CatCursor.exe` 即可运行（免安装、零外部依赖）。
 
 ---
 
