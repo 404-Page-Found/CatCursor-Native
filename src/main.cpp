@@ -32,6 +32,7 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "advapi32.lib")
 
 namespace {
 
@@ -52,6 +53,7 @@ constexpr UINT IDM_FPS_30      = 1017;
 constexpr UINT IDM_CUR_CATNIP     = 1030;
 constexpr UINT IDM_CUR_NATIVE     = 1031;
 constexpr UINT IDM_AUTO_FS        = 1035;
+constexpr UINT IDM_AUTOSTART      = 1036;
 constexpr UINT IDM_TOGGLE         = 1020;
 constexpr UINT IDM_EXIT           = 1021;
 
@@ -92,6 +94,39 @@ std::wstring getExeDir() {
     std::wstring p = getExePath();
     size_t pos = p.find_last_of(L"\\/");
     return (pos == std::wstring::npos) ? L"." : p.substr(0, pos);
+}
+
+// ---- Auto-start (per-user HKCU Run key; registry value only, no files written) ----
+constexpr wchar_t kRunKey[]   = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kRunValue[] = L"CatCursor";
+
+std::wstring autoStartCommand() { return L"\"" + getExePath() + L"\""; }
+
+// Enabled only if the Run entry exists AND points at this exe (handles moved folders).
+bool isAutoStartEnabled() {
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD cb = sizeof(buf) - sizeof(wchar_t);
+    DWORD type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_REG_SZ, &type, buf, &cb) != ERROR_SUCCESS)
+        return false;
+    return _wcsicmp(buf, autoStartCommand().c_str()) == 0;
+}
+
+bool setAutoStart(bool enable) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+        return false;
+    LSTATUS st;
+    if (enable) {
+        std::wstring cmd = autoStartCommand();
+        st = RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
+                            static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        st = RegDeleteValueW(key, kRunValue);
+        if (st == ERROR_FILE_NOT_FOUND) st = ERROR_SUCCESS;
+    }
+    RegCloseKey(key);
+    return st == ERROR_SUCCESS;
 }
 
 std::wstring activeEventName(DWORD pid) {
@@ -695,6 +730,7 @@ struct App {
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fpsMenu), L"帧率上限");
         }
         AppendMenuW(menu, MF_STRING | (autoPauseFullscreen ? MF_CHECKED : MF_UNCHECKED), IDM_AUTO_FS, L"全屏/游戏自动静默");
+        AppendMenuW(menu, MF_STRING | (isAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED), IDM_AUTOSTART, L"开机自启动");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, IDM_TOGGLE, userPaused ? L"恢复猫猫光标" : L"暂停并恢复系统指针");
         AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
@@ -1127,6 +1163,10 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_app->autoPauseFullscreen = !g_app->autoPauseFullscreen;
                         g_app->savePrefs();
                         g_app->checkFullscreen();
+                        break;
+                    case IDM_AUTOSTART:
+                        if (!setAutoStart(!isAutoStartEnabled()))
+                            MessageBoxW(hwnd, L"设置开机自启动失败（注册表写入被拒绝）。", L"CatCursor", MB_OK | MB_ICONWARNING);
                         break;
                     case IDM_TOGGLE:      g_app->togglePause(); break;
                     case IDM_EXIT:        DestroyWindow(hwnd); break;
