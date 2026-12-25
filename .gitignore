@@ -1,0 +1,19 @@
+# Build outputs and temporary files
+build/
+_ref/
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Local runtime preferences and logs
+preferences.txt
+test.log
+bench.log
+*.log
+
+# Editor / IDE
+.vs/
+.vscode/
