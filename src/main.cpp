@@ -57,11 +57,17 @@ constexpr UINT IDM_CUR_NATIVE        = 1031;
 constexpr UINT IDM_CUR_CATNIP_STATIC = 1032;
 constexpr UINT IDM_AUTO_FS           = 1035;
 constexpr UINT IDM_AUTOSTART         = 1036;
+constexpr UINT IDM_HIDE_CAPTURE      = 1037;
 constexpr UINT IDM_YARN_ALWAYS       = 1040;
 constexpr UINT IDM_YARN_HIDE_FILE    = 1041;
 constexpr UINT IDM_YARN_OFF          = 1042;
 constexpr UINT IDM_TOGGLE            = 1020;
 constexpr UINT IDM_EXIT              = 1021;
+
+// Win10 2004+ / Win11 display affinity flag: completely invisible to screenshots & screen capture (no black box)
+constexpr DWORD kWdaNone               = 0x00000000u;
+constexpr DWORD kWdaExcludeFromCapture = 0x00000011u;
+constexpr wchar_t kPrefsRegKey[]       = L"Software\\CatCursor";
 
 enum class YarnMode : int {
     Always         = 0, // 始终显示毛线球
@@ -352,19 +358,33 @@ public:
         if (freeBuffers) releaseSurface();
     }
 
-    void ensureTopmost(HWND ignoreSibling = nullptr) {
-        if (!hwnd_ || !visible_) return;
-        // Skip redundant Z-order churn if no other visible topmost window sits above us
-        bool covered = false;
+    bool setExcludeFromCapture(bool exclude) {
+        if (!hwnd_) return false;
+        DWORD target = exclude ? kWdaExcludeFromCapture : kWdaNone;
+        return SetWindowDisplayAffinity(hwnd_, target) != FALSE;
+    }
+
+    bool isCoveredByOtherTopmost(HWND ignoreSibling = nullptr) const {
+        if (!hwnd_ || !visible_) return false;
         for (HWND prev = GetWindow(hwnd_, GW_HWNDPREV); prev; prev = GetWindow(prev, GW_HWNDPREV)) {
             if (prev == ignoreSibling || !IsWindowVisible(prev)) continue;
             if (GetWindowLongPtrW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST) {
-                covered = true;
-                break;
+                return true;
             }
         }
-        if (covered) {
+        return false;
+    }
+
+    void ensureTopmost(HWND ignoreSibling = nullptr) {
+        if (isCoveredByOtherTopmost(ignoreSibling)) {
             SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
+
+    void placeBehind(HWND frontHwnd) {
+        if (hwnd_ && frontHwnd && visible_) {
+            SetWindowPos(hwnd_, frontHwnd, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
     }
@@ -556,6 +576,7 @@ struct App {
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
     YarnMode yarnMode = YarnMode::Always;
     bool autoPauseFullscreen = true;
+    bool hideFromCapture = false;
     bool userPaused = false;
     bool autoPaused = false;
     bool suspended = false;
@@ -581,6 +602,7 @@ struct App {
     bool yarnActive = false;
     bool yarnHeld = false;
     bool yarnGrabbed = false;
+    int yarnZState = 0; // 0=unsynced, 1=yarn behind cat, 2=yarn in front of cat
     double yarnReleasedMs = 0.0;
     double yarnGripTime = 0.0;
 
@@ -609,50 +631,163 @@ struct App {
 
     std::wstring prefsPath() const { return getExeDir() + L"\\preferences.txt"; }
 
-    void loadPrefs() {
-        std::ifstream f(prefsPath());
-        if (!f) return;
+    static cat::CatCoat parseCoatName(const std::string& raw) {
+        std::string c = raw;
+        // Strip UTF-8 BOM and surrounding whitespace/CR
+        if (c.size() >= 3 && static_cast<unsigned char>(c[0]) == 0xEF &&
+            static_cast<unsigned char>(c[1]) == 0xBB && static_cast<unsigned char>(c[2]) == 0xBF) {
+            c.erase(0, 3);
+        }
+        while (!c.empty() && (c.back() == '\r' || c.back() == ' ' || c.back() == '\t')) c.pop_back();
+        while (!c.empty() && (c.front() == ' ' || c.front() == '\t')) c.erase(c.begin());
+        if (c == "orange")   return cat::CatCoat::Orange;
+        if (c == "black")    return cat::CatCoat::Black;
+        if (c == "jianzhou") return cat::CatCoat::Jianzhou;
+        return cat::CatCoat::Calico;
+    }
+
+    const char* coatNameStr() const {
+        return (coat == cat::CatCoat::Orange)   ? "orange"
+             : (coat == cat::CatCoat::Black)    ? "black"
+             : (coat == cat::CatCoat::Jianzhou) ? "jianzhou"
+                                                : "calico";
+    }
+
+    bool loadPrefsFromFile(const std::wstring& path) {
+        std::ifstream f(path);
+        if (!f) return false;
         std::string c;
         int s = 0;
-        if (std::getline(f, c) && (f >> s)) {
-            if (!c.empty() && c.back() == '\r') c.pop_back();
-            if (s == 55 || s == 78 || s == 116) {
-                coat = (c == "orange")   ? cat::CatCoat::Orange
-                     : (c == "black")    ? cat::CatCoat::Black
-                     : (c == "jianzhou") ? cat::CatCoat::Jianzhou
-                                         : cat::CatCoat::Calico;
-                sizeVal = s;
+        if (!std::getline(f, c) || !(f >> s)) return false;
+        if (s == 55 || s == 78 || s == 116) {
+            coat = parseCoatName(c);
+            sizeVal = s;
+        }
+        int fc = 0;
+        if (f >> fc && (fc == 0 || fc == 30 || fc == 60)) {
+            fpsCap = fc;
+        }
+        int cs = 0;
+        if (f >> cs && (cs >= 0 && cs <= 2)) {
+            cursorStyle = static_cast<cat::CursorStyle>(cs);
+        }
+        int af = 1;
+        if (f >> af && (af == 0 || af == 1)) {
+            autoPauseFullscreen = (af != 0);
+        }
+        int ym = 0;
+        if (f >> ym && (ym >= 0 && ym <= 2)) {
+            yarnMode = static_cast<YarnMode>(ym);
+        }
+        int hc = 0;
+        if (f >> hc && (hc == 0 || hc == 1)) {
+            hideFromCapture = (hc != 0);
+        }
+        return true;
+    }
+
+    bool savePrefsToFile(const std::wstring& path) const {
+        std::ofstream f(path, std::ios::trunc);
+        if (!f) return false;
+        f << coatNameStr() << "\n"
+          << sizeVal << "\n" << fpsCap << "\n" << static_cast<int>(cursorStyle) << "\n"
+          << (autoPauseFullscreen ? 1 : 0) << "\n"
+          << static_cast<int>(yarnMode) << "\n"
+          << (hideFromCapture ? 1 : 0) << "\n";
+        f.flush();
+        return f.good();
+    }
+
+    bool loadPrefsFromRegistry(const wchar_t* regKey = kPrefsRegKey) {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, regKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+            return false;
+        }
+        bool anyLoaded = false;
+        wchar_t coatBuf[64]{};
+        DWORD cb = sizeof(coatBuf) - sizeof(wchar_t);
+        DWORD type = 0;
+        if (RegQueryValueExW(key, L"Coat", nullptr, &type, reinterpret_cast<BYTE*>(coatBuf), &cb) == ERROR_SUCCESS && type == REG_SZ) {
+            std::string narrow;
+            for (wchar_t ch : coatBuf) {
+                if (ch == L'\0') break;
+                if (ch < 128) narrow.push_back(static_cast<char>(ch));
             }
-            int fc = 0;
-            if (f >> fc && (fc == 0 || fc == 30 || fc == 60)) {
-                fpsCap = fc;
+            coat = parseCoatName(narrow);
+            anyLoaded = true;
+        }
+        auto readDword = [&](const wchar_t* name, DWORD& out) {
+            DWORD sz = sizeof(DWORD), tp = 0;
+            return RegQueryValueExW(key, name, nullptr, &tp, reinterpret_cast<BYTE*>(&out), &sz) == ERROR_SUCCESS && tp == REG_DWORD;
+        };
+        DWORD v = 0;
+        if (readDword(L"Size", v) && (v == 55 || v == 78 || v == 116)) { sizeVal = static_cast<int>(v); anyLoaded = true; }
+        if (readDword(L"FpsCap", v) && (v == 0 || v == 30 || v == 60)) { fpsCap = static_cast<int>(v); anyLoaded = true; }
+        if (readDword(L"CursorStyle", v) && v <= 2) { cursorStyle = static_cast<cat::CursorStyle>(v); anyLoaded = true; }
+        if (readDword(L"AutoPauseFullscreen", v) && v <= 1) { autoPauseFullscreen = (v != 0); anyLoaded = true; }
+        if (readDword(L"YarnMode", v) && v <= 2) { yarnMode = static_cast<YarnMode>(v); anyLoaded = true; }
+        if (readDword(L"HideFromCapture", v) && v <= 1) { hideFromCapture = (v != 0); anyLoaded = true; }
+        RegCloseKey(key);
+        return anyLoaded;
+    }
+
+    bool savePrefsToRegistry(const wchar_t* regKey = kPrefsRegKey) const {
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, regKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        const wchar_t* wCoat = (coat == cat::CatCoat::Orange)   ? L"orange"
+                             : (coat == cat::CatCoat::Black)    ? L"black"
+                             : (coat == cat::CatCoat::Jianzhou) ? L"jianzhou"
+                                                                : L"calico";
+        bool ok = (RegSetValueExW(key, L"Coat", 0, REG_SZ, reinterpret_cast<const BYTE*>(wCoat),
+                                  static_cast<DWORD>((wcslen(wCoat) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+        auto writeDword = [&](const wchar_t* name, DWORD val) {
+            if (RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(DWORD)) != ERROR_SUCCESS) {
+                ok = false;
             }
-            int cs = 0;
-            if (f >> cs && (cs >= 0 && cs <= 2)) {
-                cursorStyle = static_cast<cat::CursorStyle>(cs);
-            }
-            int af = 1;
-            if (f >> af && (af == 0 || af == 1)) {
-                autoPauseFullscreen = (af != 0);
-            }
-            int ym = 0;
-            if (f >> ym && (ym >= 0 && ym <= 2)) {
-                yarnMode = static_cast<YarnMode>(ym);
-            }
+        };
+        writeDword(L"Size", static_cast<DWORD>(sizeVal));
+        writeDword(L"FpsCap", static_cast<DWORD>(fpsCap));
+        writeDword(L"CursorStyle", static_cast<DWORD>(cursorStyle));
+        writeDword(L"AutoPauseFullscreen", autoPauseFullscreen ? 1u : 0u);
+        writeDword(L"YarnMode", static_cast<DWORD>(yarnMode));
+        writeDword(L"HideFromCapture", hideFromCapture ? 1u : 0u);
+        RegCloseKey(key);
+        return ok;
+    }
+
+    // Portable preferences.txt beside the exe always wins; HKCU\Software\CatCursor acts as a zero-file
+    // backup so read-only folders, Defender Controlled Folder Access, or running from a zip never loses settings.
+    void loadPrefs() {
+        if (!loadPrefsFromFile(prefsPath())) {
+            loadPrefsFromRegistry();
         }
     }
 
     void savePrefs() const {
-        std::ofstream f(prefsPath(), std::ios::trunc);
-        if (!f) return;
-        const char* coatStr = (coat == cat::CatCoat::Orange)   ? "orange"
-                            : (coat == cat::CatCoat::Black)    ? "black"
-                            : (coat == cat::CatCoat::Jianzhou) ? "jianzhou"
-                                                               : "calico";
-        f << coatStr << "\n"
-          << sizeVal << "\n" << fpsCap << "\n" << static_cast<int>(cursorStyle) << "\n"
-          << (autoPauseFullscreen ? 1 : 0) << "\n"
-          << static_cast<int>(yarnMode) << "\n";
+        if (selfTest) return;
+        savePrefsToFile(prefsPath());
+        savePrefsToRegistry();
+    }
+
+    void applyCaptureVisibility() {
+        catWin.setExcludeFromCapture(hideFromCapture);
+        yarnWin.setExcludeFromCapture(hideFromCapture);
+    }
+
+    void syncYarnZOrder(bool wantYarnInFront, bool force = false) {
+        if (!yarnActive || !yarnWin.visible() || !catWin.visible()) return;
+        int wantState = wantYarnInFront ? 2 : 1;
+        if (!force && wantState == yarnZState) return;
+        yarnZState = wantState;
+        if (wantState == 1) {
+            // Cat in front, yarn behind cat (keep both inside HWND_TOPMOST band)
+            yarnWin.placeBehind(catWin.hwnd());
+        } else {
+            // Yarn in front, cat behind yarn
+            catWin.placeBehind(yarnWin.hwnd());
+        }
     }
 
     void restoreCursor() {
@@ -814,6 +949,7 @@ struct App {
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fpsMenu), L"帧率上限");
         }
         AppendMenuW(menu, MF_STRING | (autoPauseFullscreen ? MF_CHECKED : MF_UNCHECKED), IDM_AUTO_FS, L"全屏/游戏自动静默");
+        AppendMenuW(menu, MF_STRING | (hideFromCapture ? MF_CHECKED : MF_UNCHECKED), IDM_HIDE_CAPTURE, L"截图/录屏时隐藏");
         AppendMenuW(menu, MF_STRING | (isAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED), IDM_AUTOSTART, L"开机自启动");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, IDM_TOGGLE, userPaused ? L"恢复猫猫光标" : L"暂停并恢复系统指针");
@@ -894,6 +1030,7 @@ struct App {
         yarn.beginAt(dipX, dipY, viewW, viewH, scale);
         yarnActive = true;
         yarnHeld = true;
+        yarnZState = 0;
         yarnGripTime = 0.0;
         yarnGrabbed = ctrl ? ctrl->grab(yarn.r * 1.45 / scale, yarn.r * cat::YarnBall::CE) : false;
         SpriteBox box = spriteBoxForSize(sizeVal);
@@ -919,6 +1056,7 @@ struct App {
         yarnHeld = false;
         yarnActive = false;
         yarnGrabbed = false;
+        yarnZState = 0;
         yarnWin.hide(true);
     }
 
@@ -1100,13 +1238,15 @@ struct App {
                            yarn.z + (ty / cat::YarnBall::SE - yarn.z) * blend, dt);
             } else if (now - yarnReleasedMs >= 900.0) {
                 yarnActive = false;
+                yarnZState = 0;
                 yarnWin.hide(true); // free DIB & scratch buffers to save RAM when not dragging!
             }
             if (yarnActive) {
                 yarn.step(dt, yarnHeld);
+                double yarnGroundY = yarn.z * cat::YarnBall::SE;
                 double halfY = box.yarnDip * 0.5;
                 double yIdealX = std::round(yarn.x) - halfY;
-                double yIdealY = std::round(yarn.z * cat::YarnBall::SE) - halfY;
+                double yIdealY = std::round(yarnGroundY) - halfY;
                 int yPhysX = monRect.left + static_cast<int>(std::lround(yIdealX * dpiScale));
                 int yPhysY = monRect.top + static_cast<int>(std::lround(yIdealY * dpiScale));
                 double yDipX = (yPhysX - monRect.left) / dpiScale;
@@ -1121,16 +1261,33 @@ struct App {
                 yarn.draw(yctx);
                 yctx.restore();
 
+                bool wasVisible = yarnWin.visible();
                 double op = yarnHeld ? 1.0 : std::clamp((900.0 - (now - yarnReleasedMs)) / 500.0, 0.0, 1.0);
                 yarnWin.present(yPhysX, yPhysY, static_cast<uint8_t>(std::lround(op * 255.0)));
+
+                // 3D depth-sorted Z-order between cat and yarn ball (with +/-2.5 DIP hysteresis):
+                // Cat stays in front when pushing upward/sideways; yarn moves in front only when truly below/ahead of cat.
+                double splitY = p.y + yarn.r * 0.35;
+                bool wantYarnInFront = (yarnZState == 2) ? (yarnGroundY > splitY - 2.5)
+                                                         : (yarnGroundY > splitY + 2.5);
+                syncYarnZOrder(wantYarnInFront, !wasVisible);
             }
         }
 
         // Periodically reaffirm topmost Z-order only if another topmost window actually covers us
         if (now - lastTopmostMs > 2500.0) {
             lastTopmostMs = now;
-            catWin.ensureTopmost(yarnActive ? yarnWin.hwnd() : nullptr);
-            if (yarnActive) yarnWin.ensureTopmost(catWin.hwnd());
+            if (yarnActive && yarnWin.visible()) {
+                LayeredSprite& frontWin = (yarnZState == 2) ? yarnWin : catWin;
+                LayeredSprite& backWin  = (yarnZState == 2) ? catWin  : yarnWin;
+                if (frontWin.isCoveredByOtherTopmost(backWin.hwnd())) {
+                    SetWindowPos(frontWin.hwnd(), HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                    backWin.placeBehind(frontWin.hwnd());
+                }
+            } else {
+                catWin.ensureTopmost(nullptr);
+            }
         }
 
         if (!drawn) {
@@ -1166,6 +1323,7 @@ struct App {
         wakeSignaled.store(false, std::memory_order_relaxed);
         yarnHeld = false;
         yarnActive = false;
+        yarnZState = 0;
         yarnWin.hide(true);
         wandBx = wandBy = wandBvx = wandBvy = wandSmVx = wandSmVy = 0.0;
         wandQx = wandQy = 0;
@@ -1415,6 +1573,11 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_app->autoPauseFullscreen = !g_app->autoPauseFullscreen;
                         g_app->savePrefs();
                         g_app->checkFullscreen();
+                        break;
+                    case IDM_HIDE_CAPTURE:
+                        g_app->hideFromCapture = !g_app->hideFromCapture;
+                        g_app->applyCaptureVisibility();
+                        g_app->savePrefs();
                         break;
                     case IDM_AUTOSTART:
                         if (!setAutoStart(!isAutoStartEnabled()))
@@ -1770,6 +1933,84 @@ int runSelfTest(HINSTANCE hInst) {
         if (app.shouldSuppressYarnDrag()) yarnModeOk = false;
     }
 
+    // Verify 3D depth Z-order between catWin and yarnWin (Issue #4)
+    bool yarnZOk = true;
+    {
+        auto isAbove = [](HWND topW, HWND botW) {
+            for (HWND cur = GetWindow(topW, GW_HWNDNEXT); cur; cur = GetWindow(cur, GW_HWNDNEXT)) {
+                if (cur == botW) return true;
+            }
+            return false;
+        };
+        double baseDipX = (center.x - app.monRect.left) / app.dpiScale;
+        double baseDipY = (center.y - app.monRect.top) / app.dpiScale;
+        app.beginYarn(baseDipX, baseDipY - 80.0);
+        app.yarn.x = baseDipX;
+        app.yarn.z = (baseDipY - 80.0) / cat::YarnBall::SE;
+        app.yarnHeld = false;
+        app.yarnReleasedMs = t + 5000.0;
+        t += 16.0;
+        app.renderFrame(t);
+        if (app.yarnZState != 1 || !isAbove(app.catWin.hwnd(), app.yarnWin.hwnd())) yarnZOk = false;
+
+        // Now place yarn clearly below/in front of cat and verify yarn moves above cat
+        app.yarn.z = (baseDipY + 120.0) / cat::YarnBall::SE;
+        t += 16.0;
+        app.renderFrame(t);
+        if (app.yarnZState != 2 || !isAbove(app.yarnWin.hwnd(), app.catWin.hwnd())) yarnZOk = false;
+        app.cancelYarnImmediately();
+    }
+
+    // Verify capture exclusion (WDA_EXCLUDEFROMCAPTURE toggle on both catWin & yarnWin)
+    bool captureHideOk = true;
+    {
+        app.hideFromCapture = true;
+        app.applyCaptureVisibility();
+        DWORD affCat = 0, affYarn = 0;
+        if (!GetWindowDisplayAffinity(app.catWin.hwnd(), &affCat) || affCat != kWdaExcludeFromCapture) captureHideOk = false;
+        if (!GetWindowDisplayAffinity(app.yarnWin.hwnd(), &affYarn) || affYarn != kWdaExcludeFromCapture) captureHideOk = false;
+        app.hideFromCapture = false;
+        app.applyCaptureVisibility();
+        if (!GetWindowDisplayAffinity(app.catWin.hwnd(), &affCat) || affCat != kWdaNone) captureHideOk = false;
+        if (!GetWindowDisplayAffinity(app.yarnWin.hwnd(), &affYarn) || affYarn != kWdaNone) captureHideOk = false;
+    }
+
+    // Verify preferences file (with BOM) + HKCU registry backup persistence (Issue #3) without touching real user prefs
+    bool prefsOk = true;
+    {
+        constexpr wchar_t kTestReg[] = L"Software\\CatCursorSelfTestTmp";
+        auto wApp = std::make_unique<App>();
+        wApp->coat = cat::CatCoat::Jianzhou;
+        wApp->sizeVal = 116;
+        wApp->fpsCap = 60;
+        wApp->cursorStyle = cat::CursorStyle::CatnipWandStatic;
+        wApp->autoPauseFullscreen = false;
+        wApp->yarnMode = YarnMode::HideOnFileDrag;
+        wApp->hideFromCapture = true;
+
+        std::wstring tmpPref = getExeDir() + L"\\build\\selftest_prefs.txt";
+        CreateDirectoryW((getExeDir() + L"\\build").c_str(), nullptr);
+        if (!wApp->savePrefsToFile(tmpPref)) prefsOk = false;
+        auto rFile = std::make_unique<App>();
+        if (!rFile->loadPrefsFromFile(tmpPref) ||
+            rFile->coat != wApp->coat || rFile->sizeVal != wApp->sizeVal || rFile->fpsCap != wApp->fpsCap ||
+            rFile->cursorStyle != wApp->cursorStyle || rFile->autoPauseFullscreen != wApp->autoPauseFullscreen ||
+            rFile->yarnMode != wApp->yarnMode || rFile->hideFromCapture != wApp->hideFromCapture) {
+            prefsOk = false;
+        }
+        DeleteFileW(tmpPref.c_str());
+
+        if (!wApp->savePrefsToRegistry(kTestReg)) prefsOk = false;
+        auto rReg = std::make_unique<App>();
+        if (!rReg->loadPrefsFromRegistry(kTestReg) ||
+            rReg->coat != wApp->coat || rReg->sizeVal != wApp->sizeVal || rReg->fpsCap != wApp->fpsCap ||
+            rReg->cursorStyle != wApp->cursorStyle || rReg->autoPauseFullscreen != wApp->autoPauseFullscreen ||
+            rReg->yarnMode != wApp->yarnMode || rReg->hideFromCapture != wApp->hideFromCapture) {
+            prefsOk = false;
+        }
+        RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
+    }
+
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
@@ -1785,6 +2026,9 @@ int runSelfTest(HINSTANCE hInst) {
         << " max_step_dip=" << maxStepDip
         << " remap_ok=" << (remapOk ? "true" : "false")
         << " yarn_mode_ok=" << (yarnModeOk ? "true" : "false")
+        << " yarn_z_ok=" << (yarnZOk ? "true" : "false")
+        << " capture_hide_ok=" << (captureHideOk ? "true" : "false")
+        << " prefs_ok=" << (prefsOk ? "true" : "false")
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
         << " user_delta=" << static_cast<long>(usrAfter - usrBefore)
         << " private_kb=" << (pmc.PrivateUsage / 1024)
@@ -1792,7 +2036,7 @@ int runSelfTest(HINSTANCE hInst) {
         << "\n";
 
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
-        !noTeleportOk || !remapOk || !yarnModeOk) return 3;
+        !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk) return 3;
     return 0;
 }
 
@@ -1947,6 +2191,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         CloseHandle(mutex);
         return 1;
     }
+    app.applyCaptureVisibility();
 
     // Spawn lightweight crash-recovery guard process
     {
