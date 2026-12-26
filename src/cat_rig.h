@@ -79,14 +79,6 @@ public:
             ctx.fill();
         }
 
-        // A thin border keeps the white fur legible on light backgrounds.
-        // Reuse the silhouette field instead of stroking every contour segment.
-        if (rig.jianzhou && opts.outline) {
-            ctx.setFillStyle(RGBA::fromHex(0xA68D79));
-            marchingSquares(xA_.data(), 0.95, 1, nullptr);
-            traceContours(ctx);
-            ctx.fill();
-        }
         ctx.setFillStyle(pal.fur);
         marchingSquares(xA_.data(), 0.0, 1, nullptr);
         traceContours(ctx);
@@ -167,13 +159,13 @@ private:
     };
 
     static constexpr CoatPalette JIANZHOU_PAL = {
-        RGBA::fromHex(0xFFFDF8), RGBA::fromHex(0x806456),
-        RGBA::fromHex(0xE6CA7C), RGBA::fromHex(0x3C2928),
-        RGBA::fromHex(0x77323E), RGBA::fromHex(0x564032),
-        true, RGBA::fromHex(0x201A20), false,
-        {255, 255, 255}, {110, 85, 60}
+        RGBA::fromHex(0xEBE5D9), RGBA::fromHex(0x9B8D7E),
+        RGBA::fromHex(0xC9D97A), RGBA::fromHex(0x382A21),
+        RGBA::fromHex(0x7A1E2A), RGBA::fromHex(0x4C3A2E),
+        true, RGBA::fromHex(0x1D1612), false,
+        {255, 255, 255}, {122, 100, 82}
     };
-    static constexpr RGBA JIANZHOU_TABBY = RGBA::fromHex(0xA58E75);
+    static constexpr RGBA JIANZHOU_TABBY = RGBA::fromHex(0xA38B73);
     static constexpr double HEAD_SCALE = 0.8;
     static constexpr double HEAD_PULL = 0.85;
     static constexpr double SKULL[3] = {26.0, 20.0, 21.5};
@@ -257,7 +249,6 @@ private:
 
     struct SolvedRig {
         bool jianzhou = false;
-        double headScale = HEAD_SCALE;
         RootFrame F;
         Vec3 root, pelvis, spine, chest, neck, head, mid, neckCtl, back;
         Vec3 hx, hy, hz;
@@ -281,15 +272,7 @@ private:
         double x, y, z, hw, th, a, b;
     };
 
-    static EarSlice earSample(double side, const CatPose::Ear& ear, double y, bool jianzhou) {
-        if (jianzhou) {
-            // Shorter, round-tipped ears that still follow pitch and splay.
-            double t = y / 25.0, u = 1.0 - t;
-            return {side * (12.5 + u * (6.0 + ear.splay * 11.0)),
-                    11.0 + u * 17.0 * std::cos(ear.pitch), -1.0 + u * 16.0 * std::sin(ear.pitch),
-                    2.4 + 8.2 * std::pow(t, 0.83), 2.2 + 5.3 * t,
-                    -ear.pitch * u, -side * (0.21 + ear.splay * u)};
-        }
+    static EarSlice earSample(double side, const CatPose::Ear& ear, double y) {
         auto curve = [](double o, double Q, double p) {
             return Q * std::pow(1.0 - std::pow(1.0 - std::min(o / 34.0, 1.0), p), 0.86);
         };
@@ -339,8 +322,7 @@ private:
 
     SolvedRig solvePose(const CatPose& Q, CatCoat coat) const {
         SolvedRig res;
-        res.jianzhou = coat == CatCoat::Jianzhou;
-        if (res.jianzhou) res.headScale = 1.08;
+        res.jianzhou = (coat == CatCoat::Jianzhou);
         RootFrame y;
         y.sq = clamp(Q.root.squash, 0.4, 2.0);
         y.kx = 1.0 / std::sqrt(y.sq);
@@ -385,9 +367,9 @@ private:
             double sV = Mq * hI + z * hi;
             return {Vq * hb + sV * hqA, Jq, -Vq * hqA + sV * hb};
         };
-        Vec3 D = y.vec(headRot(res.headScale, 0, 0));
-        Vec3 u = y.vec(headRot(0, res.headScale, 0));
-        Vec3 k = y.vec(headRot(0, 0, res.headScale));
+        Vec3 D = y.vec(headRot(HEAD_SCALE, 0, 0));
+        Vec3 u = y.vec(headRot(0, HEAD_SCALE, 0));
+        Vec3 k = y.vec(headRot(0, 0, HEAD_SCALE));
         Vec3 f = y.pt(lerpV(J, {W.x, W.y, W.z}, HEAD_PULL));
         double BA = std::sqrt((D.y * SKULL[0]) * (D.y * SKULL[0]) +
                               (u.y * SKULL[1]) * (u.y * SKULL[1]) +
@@ -440,12 +422,7 @@ private:
         }
 
         // Tail (12 segments + ground collision)
-        auto O = Q.tail;
-        if (res.jianzhou) {
-            double lift = clamp(O.lift * 1.8, 0.0, 1.0);
-            O.side += 0.14 * lift;
-            O.curlSide += 0.73 * lift;
-        }
+        const auto& O = Q.tail;
         double aA = TAIL_LEN / TAIL_N;
         Vec3 MA{-a.x * std::cos(O.lift), std::sin(O.lift), -a.z * std::cos(O.lift)};
         Vec3 tx{a.x * std::sin(O.lift), std::cos(O.lift), a.z * std::sin(O.lift)};
@@ -512,8 +489,8 @@ private:
             res.tail[i] = UV;
         }
 
-        EarSlice elTip = earSample(1.0, Q.earL, 0.0, res.jianzhou);
-        EarSlice erTip = earSample(-1.0, Q.earR, 0.0, res.jianzhou);
+        EarSlice elTip = earSample(1.0, Q.earL, 0.0);
+        EarSlice erTip = earSample(-1.0, Q.earR, 0.0);
         res.earLTip = res.hp(elTip.x, elTip.y, elTip.z);
         res.earRTip = res.hp(erTip.x, erTip.y, erTip.z);
         return res;
@@ -687,7 +664,7 @@ private:
             for (int x = 0; x < MA; ++x) {
                 double gA = static_cast<double>(x) / (MA - 1);
                 double TA = 25.0 * (0.4 * gA + 0.6 * gA * gA);
-                EarSlice es = earSample(side, ear, TA, rig.jianzhou);
+                EarSlice es = earSample(side, ear, TA);
                 double ca = std::cos(es.a), sa = std::sin(es.a);
                 double cb = std::cos(es.b), sb = std::sin(es.b);
                 auto rotE = [&](double ex, double ey, double ez) -> Vec3 {
@@ -701,7 +678,7 @@ private:
                 };
                 pushAxisEll(partId, rig.hp(es.x, es.y, es.z),
                             rotE(1, 0, 0), rotE(0, 1, 0), rotE(0, 0, 1),
-                            es.hw, rig.jianzhou ? 2.2 : 1.0 + 0.03 * TA, es.th);
+                            es.hw, 1.0 + 0.03 * TA, es.th);
             }
             parts_.push_back({partId, b, ellCount_ - 1, 3});
             b = ellCount_ - 1;
@@ -1551,32 +1528,9 @@ private:
         ctx.fill();
     }
 
-    static void drawJianzhouHead(Canvas2D& ctx, const SolvedRig& rig, const EllipsoidFrame& head,
-                                 const CoatPalette& pal) {
-        // Inner ears follow the articulated tips. Hide the pink lining from behind.
-        double facing = project(rig.hz).depth / rig.headScale;
-        if (facing > 0.0) {
-            ctx.save();
-            ctx.setGlobalAlpha(ctx.globalAlpha() * smooth(facing, 0.0, 0.42));
-            ctx.setFillStyle(RGBA::fromHex(0xF5A698));
-            for (double side : {-1.0, 1.0}) {
-                Vec3 tip = side > 0 ? rig.earLTip : rig.earRTip;
-                Vec3 base = rig.hp(side * 12.5, 11, -1);
-                Proj2 a = project(lerpV(tip, base, 0.14)), b = project(lerpV(tip, base, 0.82));
-                double x = (b.y - a.y) * 0.52, y = (a.x - b.x) * 0.52;
-                ctx.beginPath();
-                ctx.moveTo(a.x, a.y);
-                ctx.quadraticCurveTo(a.x + x * 0.85, a.y + y * 0.85, b.x + x, b.y + y);
-                ctx.lineTo(b.x - x, b.y - y);
-                ctx.quadraticCurveTo(a.x - x * 0.85, a.y - y * 0.85, a.x, a.y);
-                ctx.fill();
-            }
-            ctx.restore();
-        }
-
+    static void drawJianzhouHead(Canvas2D& ctx, const EllipsoidFrame& head, const CoatPalette& pal) {
         fillEllipsoidOutline(ctx, head, pal.fur);
-        // A white blaze that widens into the cheeks. Precompute the cap on
-        // the unit sphere once, then project only its visible side each frame.
+        // Classic white-blaze tabby cap on the unit sphere (matches the unified original head geometry)
         constexpr int slices = 48, rows = 7;
         auto sphere = [](double lon, double lat) -> Vec3 {
             return {std::sin(lon) * std::cos(lat), std::sin(lat), std::cos(lon) * std::cos(lat)};
@@ -1605,24 +1559,26 @@ private:
             if (first >= last) continue;
             for (int j = first; j <= last; ++j) {
                 Vec3 v = cap[i][j];
-                auto [x, y] = head.at(v.x, v.y, v.z);
+                double sc = (j > 0) ? 1.045 : 1.0;
+                auto [x, y] = head.at(v.x * sc, v.y * sc, v.z * sc);
                 if (j == first) ctx.moveTo(x, y);
                 else ctx.lineTo(x, y);
             }
             for (int j = last; j >= first; --j) {
                 Vec3 v = cap[i+1][j];
-                auto [x, y] = head.at(v.x, v.y, v.z);
+                double sc = (j > 0) ? 1.045 : 1.0;
+                auto [x, y] = head.at(v.x * sc, v.y * sc, v.z * sc);
                 ctx.lineTo(x, y);
             }
             ctx.closePath();
         }
         ctx.fill();
 
-        // Tapered markings on the forehead, cheeks and back of the head.
+        // Tapered tabby stripes on the forehead, cheeks, and back of the head (scaled cleanly for HEAD_SCALE = 0.8)
         static constexpr double marks[][5] = {
-            {0.29,0.57,0.36,1.25,1.55}, {0.55,0.63,0.79,1.14,1.45},
-            {0.88,0.18,1.55,-0.05,1.32}, {1.04,-0.06,1.53,-0.29,1.02},
-            {2.45,0.14,2.68,1.26,1.90}, {2.96,0.06,3.03,1.37,2.05}
+            {0.29,0.57,0.36,1.25,1.25}, {0.55,0.63,0.79,1.14,1.18},
+            {0.88,0.18,1.55,-0.05,1.08}, {1.04,-0.06,1.53,-0.29,0.85},
+            {2.45,0.14,2.68,1.26,1.55}, {2.96,0.06,3.03,1.37,1.65}
         };
         ctx.setFillStyle(pal.stripe);
         ctx.beginPath();
@@ -1752,31 +1708,39 @@ private:
             fillEllipsoidCap(ctx, bodyEF, {-0.80, 0.38, -0.46}, 0.74, colBlack);
         };
 
-        // Re-paint white lower legs & paws that sit in front of refDepth (keeps white socks clean without eating back patches)
+        // Re-paint white lower socks & paws using per-point depth testing so rear legs never cut ugly holes
+        // into the torso's calico/tabby rump patches or flicker in depth during walk/run/back views (Issue #8).
         auto paintCloserWhiteLegs = [&](double refDepth) {
             ctx.setFillStyle(colWhite);
             for (int idx = 0; idx < 4; ++idx) {
                 const auto& lg = rig.legs[idx];
                 Proj2 pawP = project(lg.paw);
                 Proj2 kneeP = project(lg.knee);
-                if (std::max(pawP.depth, kneeP.depth) <= refDepth + 2.5) continue;
+                if (std::max(pawP.depth, kneeP.depth) <= refDepth + 1.5) continue;
+                int legMask = (1 << (idx + 1));
                 Vec3 aA = lerpV(lg.hip, lg.front ? rig.chest : rig.pelvis, 0.22);
                 Vec3 midK{lg.knee.x * 1.7 - (lg.hip.x + lg.paw.x) * 0.35,
                           lg.knee.y * 1.7 - (lg.hip.y + lg.paw.y) * 0.35,
                           lg.knee.z * 1.7 - (lg.hip.z + lg.paw.z) * 0.35};
-                double r0 = lg.front ? 6.8 : mix(7.8, 10.2, gUp);
-                double r1 = lg.front ? 5.9 : mix(6.6, 8.6, gUp);
+                // Front legs keep crisp lower-forearm socks; rear legs stay neatly on lower ankle & paw
+                // so hip/rump orange & black saddle markings remain smooth and continuous from 360 deg.
+                int sStart = lg.front ? 3 : 4;
+                double r0 = lg.front ? 6.2 : 6.0;
+                double r1 = lg.front ? 5.6 : 5.4;
                 ctx.beginPath();
-                for (int s = 2; s <= 6; ++s) { // lower thigh/forearm to paw only
+                for (int s = sStart; s <= 6; ++s) {
                     double t = static_cast<double>(s) / 6.0;
                     Proj2 pt = project(bez(aA, midK, lg.paw, t));
-                    double rad = (1 - t) * (1 - t) * r0 + 2 * t * (1 - t) * r1 + t * t * 5.1;
+                    if (depthAt(pt.x, pt.y, legMask) > pt.depth + 2.2) continue;
+                    double rad = (1 - t) * (1 - t) * r0 + 2 * t * (1 - t) * r1 + t * t * 5.0;
                     ctx.moveTo(pt.x + rad, pt.y);
                     ctx.arc(pt.x, pt.y, rad, 0.0, TAU);
                 }
                 Proj2 fp = project(lg.foot);
-                ctx.moveTo(fp.x + 5.8, fp.y);
-                ctx.arc(fp.x, fp.y, 5.8, 0.0, TAU);
+                if (depthAt(fp.x, fp.y, legMask) <= fp.depth + 2.2) {
+                    ctx.moveTo(fp.x + 5.5, fp.y);
+                    ctx.arc(fp.x, fp.y, 5.5, 0.0, TAU);
+                }
                 ctx.fill();
             }
         };
@@ -1789,7 +1753,7 @@ private:
             if (rig.jianzhou) {
                 paintEarPatch(PART_EARL, JIANZHOU_TABBY);
                 paintEarPatch(PART_EARR, JIANZHOU_TABBY);
-                drawJianzhouHead(ctx, rig, headEF, pal);
+                drawJianzhouHead(ctx, headEF, pal);
                 return;
             }
             double earLDepth = project(rig.earLTip).depth;
@@ -1800,12 +1764,19 @@ private:
             paintEarPatch(leftCloser ? PART_EARL : PART_EARR, leftCloser ? colOrange : colBlack);
             // Clean creamy-white skull base ("开脸" white muzzle, cheeks, chin & center blaze)
             fillEllipsoidOutline(ctx, headEF, colWhite, 36);
+            // Slightly expanded cap frame (1.035x) eliminates the 0.5px alpha seam at the ear-skull junction
+            EllipsoidFrame headCapEF = makeEllipsoidFrame(
+                rig.head,
+                {rig.hx.x * (SKULL[0] * 1.115), rig.hx.y * (SKULL[0] * 1.115), rig.hx.z * (SKULL[0] * 1.115)},
+                {rig.hy.x * (SKULL[1] * 1.115), rig.hy.y * (SKULL[1] * 1.115), rig.hy.z * (SKULL[1] * 1.115)},
+                {rig.hz.x * (SKULL[2] * 1.115), rig.hz.y * (SKULL[2] * 1.115), rig.hz.z * (SKULL[2] * 1.115)}
+            );
             // Left upper forehead / temple patch in warm orange (#EE8E35), joining orange left ear
-            fillEllipsoidCap(ctx, headEF, {0.72, 0.72, 0.24}, 0.56, colOrange);
+            fillEllipsoidCap(ctx, headCapEF, {0.72, 0.72, 0.24}, 0.56, colOrange);
             // Right upper crown / temple patch in warm charcoal-black (#231F1E), joining black right ear
-            fillEllipsoidCap(ctx, headEF, {-0.72, 0.70, 0.18}, 0.58, colBlack);
+            fillEllipsoidCap(ctx, headCapEF, {-0.72, 0.70, 0.18}, 0.58, colBlack);
             // Warm orange accent on back-left of skull (keeps rear view cute & balanced!)
-            fillEllipsoidCap(ctx, headEF, {0.38, 0.44, -0.82}, 0.70, colOrange);
+            fillEllipsoidCap(ctx, headCapEF, {0.38, 0.44, -0.82}, 0.70, colOrange);
         };
 
         // Depth-ordered painter's pass (clean 3D layering from all 360 deg!)
@@ -1825,22 +1796,6 @@ private:
         if (tailInFrontOfBody && tailInFrontOfHead) paintTailPatches();
 
         paintCloserWhiteLegs(headEF.depth + 4.0);
-        if (rig.jianzhou) {
-            ctx.setStrokeStyle(RGBA::fromHex(0xBBA591));
-            ctx.setLineWidth(0.9);
-            ctx.beginPath();
-            for (int i = 0; i < 4; ++i) {
-                Proj2 p = project(rig.legs[i].foot);
-                if (depthAt(p.x, p.y, 1 << (i+1)) > p.depth + 3.5) continue;
-                ctx.moveTo(p.x + 4.65, p.y);
-                ctx.ellipse(p.x, p.y, 4.65, 3.9, 0, 0, PI);
-                for (double offset : {-1.35, 1.35}) {
-                    ctx.moveTo(p.x + offset, p.y + 2.1);
-                    ctx.lineTo(p.x + offset, p.y + 3.6);
-                }
-            }
-            ctx.stroke();
-        }
     }
 
     struct DecalPt { double u, v, f; bool ok; };
@@ -1866,7 +1821,7 @@ private:
             double k = solved->hx.y * U + solved->hy.y * m + solved->hz.y * D;
             double f = solved->hx.z * U + solved->hy.z * m + solved->hz.z * D;
             Vec3 v = solved->hp(i, I, E);
-            double BA = (k * SE + f * CE) / u / solved->headScale;
+            double BA = (k * SE + f * CE) / u / HEAD_SCALE;
             double uA = v.x;
             double AA = v.z * SE - v.y * CE;
             double N = v.z * CE + v.y * SE;
@@ -1920,84 +1875,6 @@ private:
         ctx.stroke();
     }
 
-    void drawJianzhouFace(Canvas2D& ctx, const SolvedRig& rig, const CatPose& pose, const CoatPalette& pal) const {
-        // A tangent frame lets small facial details tilt and turn with the skull.
-        auto feature = [&](double lon, double lat, auto paint) {
-            auto map = makeDecal(rig, lon, lat);
-            auto p = map.eval(0, 0);
-            if (!p.ok) return;
-            auto a = map.eval(1, 0), b = map.eval(0, -1);
-            ctx.save();
-            ctx.setGlobalAlpha(ctx.globalAlpha() * smooth(p.f, 0.06, 0.27));
-            ctx.transform(a.u-p.u, a.v-p.v, b.u-p.u, b.v-p.v, p.u, p.v);
-            ctx.scale(0.88, 0.88);
-            paint();
-            ctx.restore();
-        };
-        auto oval = [&](RGBA color, double x, double y, double rx, double ry) {
-            ctx.setFillStyle(color);
-            ctx.beginPath();
-            ctx.ellipse(x, y, rx, ry, 0, 0, TAU);
-            ctx.fill();
-        };
-        const auto& eyes = pose.eyes;
-        for (double side : {-1.0, 1.0}) {
-            feature(side * 0.72, -0.267, [&]() {
-                oval(RGBA::fromHex(0xFFA594, 94), 0, 0, 5.5, 2.48);
-                ctx.setLineWidth(0.8);
-                ctx.setStrokeStyle(RGBA::fromHex(0xAC8D76));
-                ctx.beginPath();
-                for (double h : {0.0, 2.45}) {
-                    ctx.moveTo(0, h);
-                    ctx.quadraticCurveTo(4*side, h-0.6, 8*side, 1.8*h-1.4);
-                }
-                ctx.stroke();
-            });
-            if (eyes.dizzy > 0.5) continue; // use the shared spiral animation
-            feature(side * 0.558, 0.073, [&]() {
-                double open = clamp(eyes.open, 0.0, 1.12) * (1.0 - eyes.happy);
-                if (open < 0.15) {
-                    ctx.setLineWidth(1.75);
-                    ctx.setStrokeStyle(pal.lid);
-                    ctx.beginPath();
-                    ctx.moveTo(-6, 0);
-                    ctx.quadraticCurveTo(0, 3.8 - 9 * eyes.happy, 6, 0);
-                    ctx.stroke();
-                    return;
-                }
-                double dx = eyes.lookX * 0.8 - side * 0.35, dy = -eyes.lookY * 0.7 - 0.15;
-                ctx.scale(1, open);
-                oval(pal.lid, 0, -0.24, 7.85, 8.15);
-                oval(pal.eye, 0, 0.38, 6.95, 6.95);
-                oval(pal.pupil, dx, dy, 5.85, 6.38);
-                oval(RGBA::fromHex(0x41333A), dx-0.25, dy-2.25, 4.42, 3.13);
-                oval(RGBA::fromHex(0xFFFFFF), dx-2.25, dy-2.85, 1.98, 1.89);
-                oval(RGBA::fromHex(0xFFF7D6), dx+2.3, dy+2.2, 0.89, 0.91);
-            });
-        }
-        feature(0, -0.207, [&]() {
-            if (pose.mouth.open <= 0.03) {
-                ctx.setLineWidth(1.08);
-                ctx.setStrokeStyle(RGBA::fromHex(0x905E58));
-                ctx.beginPath();
-                ctx.moveTo(0, 0.55);
-                ctx.lineTo(0, 2.5);
-                for (double side : {-1.0, 1.0}) {
-                    ctx.moveTo(0, 2.45);
-                    ctx.quadraticCurveTo(2.5*side, 4.9, 4.7*side, 2.1);
-                }
-                ctx.stroke();
-            }
-            ctx.setFillStyle(RGBA::fromHex(0xE88985));
-            ctx.beginPath();
-            ctx.moveTo(0, 1.65);
-            ctx.bezierCurveTo(-5, -1.45, -2.55, -2.2, 0, -1.94);
-            ctx.bezierCurveTo(2.55, -2.2, 5, -1.45, 0, 1.65);
-            ctx.fill();
-            oval(RGBA::fromHex(0xFFD5C6), -0.65, -1.12, 1, 0.45);
-        });
-    }
-
     void drawFace(Canvas2D& ctx, const SolvedRig& rig, const CatPose& y, const CoatPalette& pal, double scale, bool hi) const {
         const auto& G = y.eyes;
         double minW = 0.95 / scale;
@@ -2006,9 +1883,7 @@ private:
         double c = clamp(G.happy, 0.0, 1.0);
         double h = clamp(G.dizzy, 0.0, 1.0);
 
-        if (rig.jianzhou) drawJianzhouFace(ctx, rig, y, pal);
         for (double side : {1.0, -1.0}) {
-            if (rig.jianzhou && h <= 0.5) break;
             auto W = makeDecal(rig, side * EYE_AZ + clamp(G.lookX, -1.0, 1.0) * 0.09,
                                EYE_EL + clamp(G.lookY, -1.0, 1.0) * 0.09);
             double b = smooth(W.eval(0, 0).f, 0.08, 0.26);
@@ -2239,7 +2114,7 @@ private:
         double p = (h * 0.5 + 10.5) * c;
         double T = 13.6 * c;
         Proj2 R = project(rig.head);
-        double iA = clamp(rig.hz.x / rig.headScale * 1.5, -1.0, 1.0);
+        double iA = clamp(rig.hz.x / HEAD_SCALE * 1.5, -1.0, 1.0);
         double W = R.x + iA * 24.0;
         double b = R.y - 53.5 - 4.0 * G;
         if (hasView && view) {

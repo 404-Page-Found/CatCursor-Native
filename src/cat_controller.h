@@ -237,8 +237,24 @@ public:
         return true;
     }
 
+    // Playful window-resize helper animation: cat braces both paws onto the window border,
+    // leans back/forward with effort, flattens ears slightly, and wags tail energetically!
+    bool setResizeTug(bool active) {
+        if (active) {
+            bool ok = grab(4.0, 0.0);
+            mA_.tug = ok;
+            return ok;
+        }
+        mA_.tug = false;
+        drop();
+        return true;
+    }
+
     void drop() {
-        if (mA_.active) mA_.on = false;
+        if (mA_.active) {
+            mA_.on = false;
+            mA_.tug = false;
+        }
     }
 
     // Trigger clip for self-test / demo
@@ -572,13 +588,16 @@ public:
         // Overlay paw swat
         if (j_.active) applyPawOverlay(pose, dt);
 
-        // Overlay yarn grab / stretch
+        // Overlay yarn grab / stretch / window-resize tug
         if (mA_.active) {
             bool close = !w_.active && std::hypot(N - t_.x, O - t_.z) < oA_ + 34.0;
             mA_.t += dt;
             mA_.g += (((mA_.on && close && KA == ClipId::Idle) ? 1.0 : 0.0) - mA_.g) * (1.0 - std::exp(-dt / 0.075));
+            mA_.tugW += (((mA_.tug && mA_.on && KA == ClipId::Idle) ? 1.0 : 0.0) - mA_.tugW) * (1.0 - std::exp(-dt / 0.08));
             if (KA == ClipId::SpinFall || (!mA_.on && mA_.g < 0.01)) {
                 mA_.active = false;
+                mA_.tug = false;
+                mA_.tugW = 0.0;
             } else {
                 CatPose sq = clips.evalStretchAt(kA_ ? 0.0 : frac(mA_.t / clips.meta(ClipId::Stretch).duration), mA_.h);
                 double Vq = mA_.g;
@@ -603,6 +622,30 @@ public:
                     blendPart(pose.leg(i).y, sq.leg(i).y, Vq);
                     blendPart(pose.leg(i).z, sq.leg(i).z, Vq);
                     blendPart(pose.leg(i).curl, sq.leg(i).curl, Vq);
+                }
+
+                // Window-resize effort overlay: focused airplane ears, energetic tail wag, rhythmic brace-and-tug!
+                double tw = mA_.tugW * Vq;
+                if (tw > 0.01 && !kA_) {
+                    double effort = clamp(std::hypot(E.first, E.second) / 360.0, 0.0, 1.0);
+                    double fwdPull = (E.first * std::sin(q_) + E.second * std::cos(q_)) / 380.0;
+                    double lean = clamp(fwdPull, -1.0, 1.0); // >0 pushing forward, <0 pulling backward
+                    double wobble = std::sin(mA_.t * 22.0) * (0.45 + 0.55 * effort);
+                    pose.pelvis.z += (-3.5 + lean * 2.5 - wobble * 1.2) * tw;
+                    pose.pelvis.y += (-2.5 + std::fabs(wobble) * 1.2) * tw;
+                    pose.chest.z  += (lean * 2.0 + wobble * 1.0) * tw;
+                    pose.chest.y  += (-1.8) * tw;
+                    pose.head.pitch += (10.0 * DEG + wobble * 3.0 * DEG) * tw;
+                    pose.head.roll  += (std::sin(mA_.t * 14.0) * 6.0 * DEG) * tw;
+                    pose.earL.pitch += (16.0 * DEG) * tw;
+                    pose.earR.pitch += (16.0 * DEG) * tw;
+                    pose.earL.splay += (18.0 * DEG) * tw;
+                    pose.earR.splay += (18.0 * DEG) * tw;
+                    pose.tail.wave  += (0.35 + 0.35 * effort) * tw;
+                    pose.tail.phase  = -mA_.t * (10.0 + 8.0 * effort);
+                    pose.tail.side  += std::sin(mA_.t * 12.0) * 18.0 * DEG * tw;
+                    pose.legBL.z    += -3.0 * tw;
+                    pose.legBR.z    += -3.0 * tw;
                 }
             }
         }
@@ -748,11 +791,12 @@ private:
 
     class ShakeDetector {
     public:
-        void reset() { S_.clear(); hasL_ = false; }
+        void reset() { S_.clear(); ring_.clear(); hasL_ = false; }
         bool add(double x, double y, double t) {
             if (!hasL_) {
                 hasL_ = true; L_ = {x, y, t};
                 k_ = {x, y, t, x, y, t, 0, 0};
+                ring_.push_back({x, y, t});
                 return false;
             }
             double GA = std::hypot(x - L_.x, y - L_.y);
@@ -761,13 +805,21 @@ private:
                 return false;
             }
             L_ = {x, y, t};
+
+            // Maintain a lightweight rolling window for fast circle-spin dizziness detection (Issue #8)
+            ring_.push_back({x, y, t});
+            while (ring_.size() > 64 || (ring_.size() > 2 && t - ring_.front().t > 1050.0)) {
+                ring_.pop_front();
+            }
+            bool circleHit = checkCircleFast(t);
+
             k_.path += GA;
             double PA = k_.ex - k_.px, Uq = k_.ey - k_.py;
             double pq = std::hypot(PA, Uq);
-            if (pq < 4.0) { k_.ex = x; k_.ey = y; k_.et = t; k_.pathE = k_.path; return false; }
+            if (pq < 4.0) { k_.ex = x; k_.ey = y; k_.et = t; k_.pathE = k_.path; return circleHit; }
             double Pq = ((x - k_.ex) * PA + (y - k_.ey) * Uq) / pq;
-            if (Pq >= 0.0) { k_.ex = x; k_.ey = y; k_.et = t; k_.pathE = k_.path; return false; }
-            if (-Pq < std::max(5.0, 0.1 * pq)) return false;
+            if (Pq >= 0.0) { k_.ex = x; k_.ey = y; k_.et = t; k_.pathE = k_.path; return circleHit; }
+            if (-Pq < std::max(5.0, 0.1 * pq)) return circleHit;
             S_.push_back({pq, std::max(0.004, (k_.et - k_.pt) / 1000.0), k_.pathE,
                           PA / pq, Uq / pq, k_.pt, k_.et, 0.5 * (k_.ex + k_.px), 0.5 * (k_.ey + k_.py)});
             if (S_.size() > 24) S_.erase(S_.begin());
@@ -778,18 +830,57 @@ private:
 
         ShakeResult read(double nowMs) const {
             ShakeResult res;
+            // 1) Fast circular swirl detector (spinning mouse in ~1.8+ tight fast circles triggers SpinFall!)
+            if (ring_.size() >= 10 && nowMs - ring_.back().t < 150.0) {
+                double sumAng = 0.0, pathLen = 0.0;
+                double minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+                double prevDir = 0.0;
+                bool hasPrevDir = false;
+                double tFirst = ring_.back().t;
+                for (int i = static_cast<int>(ring_.size()) - 1; i > 0; --i) {
+                    const auto& b = ring_[i];
+                    const auto& a = ring_[i - 1];
+                    if (nowMs - a.t > 950.0) break;
+                    double dx = b.x - a.x, dy = b.y - a.y;
+                    double seg = std::hypot(dx, dy);
+                    if (seg < 2.0) continue;
+                    pathLen += seg;
+                    tFirst = a.t;
+                    minX = std::min({minX, a.x, b.x}); maxX = std::max({maxX, a.x, b.x});
+                    minY = std::min({minY, a.y, b.y}); maxY = std::max({maxY, a.y, b.y});
+                    double dir = std::atan2(dy, dx);
+                    if (hasPrevDir) {
+                        double da = CatPose::wrap(prevDir - dir);
+                        if (std::fabs(da) < 2.2) sumAng += da;
+                    }
+                    prevDir = dir;
+                    hasPrevDir = true;
+                    double dur = std::max(0.08, (ring_.back().t - tFirst) / 1000.0);
+                    double span = std::hypot(maxX - minX, maxY - minY);
+                    if (std::fabs(sumAng) >= 1.85 * TAU && pathLen / dur >= 520.0 && span >= 32.0 && span <= 480.0) {
+                        res.kind = 1;
+                        res.n = 4;
+                        res.x = 0.5 * (minX + maxX);
+                        res.y = 0.5 * (minY + maxY);
+                        res.len = 0.5 * span;
+                        return res;
+                    }
+                }
+            }
+
+            // 2) Responsive back-and-forth fast shake detector (relaxed angle/straightness/speed for 60Hz & curved flicks)
             std::vector<Stroke> chain;
             for (int i = static_cast<int>(S_.size()) - 1; i >= 0; --i) {
                 const auto& GA = S_[i];
-                if (GA.len < 7.0 || GA.dur > 0.6 ||
-                    GA.path / GA.len > 1.27 + (GA.len < 32.0 ? 4.5 : 1.5) / GA.len) break;
+                if (GA.len < 7.0 || GA.dur > 0.65 ||
+                    GA.path / GA.len > 1.48 + (GA.len < 32.0 ? 5.0 : 1.8) / GA.len) break;
                 if (!chain.empty()) {
                     const auto& prev = chain.back();
-                    if (GA.ux * prev.ux + GA.uy * prev.uy > -0.78 || prev.t0 - GA.t > 60.0) break;
+                    if (GA.ux * prev.ux + GA.uy * prev.uy > -0.52 || prev.t0 - GA.t > 110.0) break;
                 }
                 chain.push_back(GA);
             }
-            if (chain.empty() || nowMs - chain[0].t >= 420.0) return res;
+            if (chain.empty() || nowMs - chain[0].t >= 450.0) return res;
             res.n = static_cast<int>(chain.size());
             size_t uq = std::min<size_t>(2, chain.size());
             for (size_t i = 0; i < uq; ++i) {
@@ -802,14 +893,15 @@ private:
                 for (size_t i = 0; i < n; ++i) { mn = std::min(mn, a[i].len); mx = std::max(mx, a[i].len); }
                 return mx > 0.0 ? mn / mx : 0.0;
             };
-            if (chain.size() >= 4) {
+            if (chain.size() >= 3) {
+                size_t cnt = std::min<size_t>(4, chain.size());
                 double sumL = 0, sumD = 0;
                 bool allFast = true;
-                for (size_t i = 0; i < 4; ++i) {
+                for (size_t i = 0; i < cnt; ++i) {
                     sumL += chain[i].len; sumD += chain[i].dur;
-                    if (chain[i].len / chain[i].dur < 420.0) allFast = false;
+                    if (chain[i].len / chain[i].dur < 320.0) allFast = false;
                 }
-                if (sumD <= 1.0 && sumL / 4.0 >= 55.0 && sumL / sumD >= 1100.0 && allFast && evenness(chain.data(), 4) >= 0.25) {
+                if (sumD <= 1.05 && sumL / cnt >= 40.0 && sumL / sumD >= 780.0 && allFast && evenness(chain.data(), cnt) >= 0.22) {
                     res.kind = 1;
                     return res;
                 }
@@ -834,8 +926,8 @@ private:
                 bool growing = (spdRest > 0 && spd02 > 1.5 * spdRest) || (eV > 0.6 * soft[0].len && eV / RV > 1.5 * 1.25 * sumL / sumD);
                 if ((nowMs - soft.back().t0) / 1000.0 >= 0.45 &&
                     sumD / soft.size() <= 0.36 &&
-                    sumL / sumD >= 40.0 && sumL / sumD < 1100.0 &&
-                    spd02 < 1100.0 && evenness(soft.data(), 3) >= 0.3 &&
+                    sumL / sumD >= 40.0 && sumL / sumD < 780.0 &&
+                    spd02 < 780.0 && evenness(soft.data(), 3) >= 0.3 &&
                     lV < 1.1 * sumL / soft.size() && !growing) {
                     res.kind = 2;
                 }
@@ -844,9 +936,13 @@ private:
         }
 
     private:
+        bool checkCircleFast(double nowMs) const {
+            return ring_.size() >= 10 && (nowMs - ring_.front().t >= 180.0);
+        }
         struct Stroke { double len, dur, path, ux, uy, t0, t, mx, my; };
         struct Cur { double px, py, pt, ex, ey, et, path, pathE; };
         std::vector<Stroke> S_;
+        std::deque<HistPt> ring_;
         bool hasL_ = false;
         HistPt L_{};
         Cur k_{};
@@ -1446,7 +1542,7 @@ private:
     std::vector<PawSide> xA_, eA_;
     bool hasQueuedDashPress_ = false;
     struct { bool active = false; double t = 0, clock = 0, loud = 1, to = 1; } tq_;
-    struct { bool active = false, on = false; double g = 0, h = 0, dy = 0, off = 0, t = 0, until = 1e30, x = 0, z = 0; } mA_;
+    struct { bool active = false, on = false, tug = false; double g = 0, tugW = 0, h = 0, dy = 0, off = 0, t = 0, until = 1e30, x = 0, z = 0; } mA_;
     struct { double d = 0, dir = 1, rate = 0, until = -1e9, demo = -1e9; } bA_;
 
     // Pose transition blender

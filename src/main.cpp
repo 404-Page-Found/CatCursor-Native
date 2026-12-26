@@ -55,6 +55,7 @@ constexpr UINT IDM_FPS_30      = 1017;
 constexpr UINT IDM_CUR_CATNIP        = 1030;
 constexpr UINT IDM_CUR_NATIVE        = 1031;
 constexpr UINT IDM_CUR_CATNIP_STATIC = 1032;
+constexpr UINT IDM_CUR_LASER_DOT     = 1033;
 constexpr UINT IDM_AUTO_FS           = 1035;
 constexpr UINT IDM_AUTOSTART         = 1036;
 constexpr UINT IDM_HIDE_CAPTURE      = 1037;
@@ -503,6 +504,27 @@ bool isFullscreenOrGameActive() {
     return isWindowFullscreen(GetForegroundWindow());
 }
 
+// True when Windows is inside a modal window resize/move loop (zero cross-process messages!)
+bool isWindowMoveSizeActive() {
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    return GetGUIThreadInfo(0, &gti) && ((gti.flags & GUI_INMOVESIZE) != 0);
+}
+
+// Fast 12ms-timeout hit-test to recognize grabbing a window resize border right at WM_LBUTTONDOWN
+bool isWindowResizeBorderOrigin(POINT pt) {
+    HWND hit = WindowFromPoint(pt);
+    if (!hit) return false;
+    HWND root = GetAncestor(hit, GA_ROOT);
+    if (!root) root = hit;
+    DWORD_PTR res = 0;
+    if (SendMessageTimeoutW(root, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y),
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 12, &res) != 0) {
+        if (res >= HTLEFT && res <= HTBOTTOMRIGHT) return true;
+    }
+    return false;
+}
+
 // True ONLY when Windows is actively performing a real OLE/Shell drag (never triggers on blank-area marquee selection).
 bool isActiveFileDrag() {
     HWND h = FindWindowW(L"SysDragImage", nullptr);
@@ -617,12 +639,15 @@ struct App {
     POINT dragOrigin{};
     double dragDownMs = 0.0;
     bool dragOriginIsFileArea = false;
+    bool dragOriginIsResizeBorder = false;
     bool suppressYarnThisDrag = false;
     bool hasPrevPt = false;
     POINT prevPt{};
     bool dragging = false;
     bool fileDragging = false;
     bool filePushGrabbed = false;
+    bool resizeDragging = false;
+    bool resizeTugGrabbed = false;
     bool yarnActive = false;
     bool yarnHeld = false;
     bool yarnGrabbed = false;
@@ -692,7 +717,7 @@ struct App {
             fpsCap = fc;
         }
         int cs = 0;
-        if (f >> cs && (cs >= 0 && cs <= 2)) {
+        if (f >> cs && (cs >= 0 && cs <= 3)) {
             cursorStyle = static_cast<cat::CursorStyle>(cs);
         }
         int af = 1;
@@ -747,7 +772,7 @@ struct App {
         DWORD v = 0;
         if (readDword(L"Size", v) && (v == 55 || v == 78 || v == 116)) { sizeVal = static_cast<int>(v); anyLoaded = true; }
         if (readDword(L"FpsCap", v) && (v == 0 || v == 30 || v == 60)) { fpsCap = static_cast<int>(v); anyLoaded = true; }
-        if (readDword(L"CursorStyle", v) && v <= 2) { cursorStyle = static_cast<cat::CursorStyle>(v); anyLoaded = true; }
+        if (readDword(L"CursorStyle", v) && v <= 3) { cursorStyle = static_cast<cat::CursorStyle>(v); anyLoaded = true; }
         if (readDword(L"AutoPauseFullscreen", v) && v <= 1) { autoPauseFullscreen = (v != 0); anyLoaded = true; }
         if (readDword(L"YarnMode", v) && v <= 2) { yarnMode = static_cast<YarnMode>(v); anyLoaded = true; }
         if (readDword(L"HideFromCapture", v) && v <= 1) { hideFromCapture = (v != 0); anyLoaded = true; }
@@ -955,6 +980,7 @@ struct App {
         if (curMenu) {
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::CatnipWand       ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_CATNIP,        L"绿色逗猫棒 (弹性弯曲)");
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::CatnipWandStatic ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_CATNIP_STATIC, L"绿色逗猫棒 (静态省资源)");
+            AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::LaserDot         ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_LASER_DOT,     L"小红点激光笔");
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::SystemNative     ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_NATIVE,        L"保留系统指针");
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(curMenu), L"指针样式");
         }
@@ -1076,6 +1102,11 @@ struct App {
         filePushGrabbed = ctrl ? ctrl->grab(0.0, 0.0) : false;
     }
 
+    void beginResizeTug() {
+        resizeDragging = true;
+        resizeTugGrabbed = ctrl ? ctrl->setResizeTug(true) : false;
+    }
+
     // Smoothly hide yarn & restore cursor when an OS file drag image appears mid-drag,
     // while keeping the cat's cute front-paw push pose (matching the original web demo!).
     void switchYarnToFilePush() {
@@ -1091,14 +1122,30 @@ struct App {
         beginFilePush();
     }
 
+    // Smoothly switch from yarn to the playful window-resize helper animation (keeps resize arrow visible!)
+    void switchYarnToResizeTug() {
+        if (dragging) {
+            dragging = false;
+            if (drawn) applyCursor(false, true);
+        }
+        yarnHeld = false;
+        yarnActive = false;
+        yarnGrabbed = false;
+        yarnZState = 0;
+        yarnWin.hide(true);
+        beginResizeTug();
+    }
+
     void cancelYarnImmediately() {
         if (dragging) {
             dragging = false;
             if (drawn) applyCursor(false, true);
         }
-        if ((yarnHeld || fileDragging) && ctrl) ctrl->drop();
+        if ((yarnHeld || fileDragging || resizeDragging) && ctrl) ctrl->drop();
         fileDragging = false;
         filePushGrabbed = false;
+        resizeDragging = false;
+        resizeTugGrabbed = false;
         yarnHeld = false;
         yarnActive = false;
         yarnGrabbed = false;
@@ -1109,7 +1156,13 @@ struct App {
     void releaseBallFromInput(POINT pt, double now) {
         hasOrigin = false;
         dragOriginIsFileArea = false;
+        dragOriginIsResizeBorder = false;
         suppressYarnThisDrag = false;
+        if (resizeDragging) {
+            resizeDragging = false;
+            resizeTugGrabbed = false;
+            if (ctrl) ctrl->setResizeTug(false);
+        }
         if (fileDragging) {
             fileDragging = false;
             filePushGrabbed = false;
@@ -1142,7 +1195,9 @@ struct App {
                     hasOrigin = true;
                     dragOrigin = ev.pt;
                     dragDownMs = now;
-                    dragOriginIsFileArea = (yarnMode == YarnMode::HideOnFileDrag) ? isFileDragOrigin(ev.pt) : false;
+                    dragOriginIsResizeBorder = isWindowResizeBorderOrigin(ev.pt);
+                    dragOriginIsFileArea = (!dragOriginIsResizeBorder && yarnMode == YarnMode::HideOnFileDrag)
+                                               ? isFileDragOrigin(ev.pt) : false;
                     suppressYarnThisDrag = false;
                     ctrl->press(cat::PawSide::Left, dipX, dipY, now);
                     break;
@@ -1183,17 +1238,31 @@ struct App {
             if (GetAsyncKeyState(VK_LBUTTON) >= 0) {
                 releaseBallFromInput(pt, now);
             } else if (dragging) {
-                // If an OS file drag starts slightly after yarn appeared, seamlessly switch to cursor-visible file push
-                if (yarnMode == YarnMode::HideOnFileDrag && isActiveFileDrag()) {
+                if (isWindowMoveSizeActive()) {
+                    // Window resize/move started: hide yarn, keep directional cursor visible & brace paws onto border!
+                    suppressYarnThisDrag = true;
+                    switchYarnToResizeTug();
+                } else if (yarnMode == YarnMode::HideOnFileDrag && isActiveFileDrag()) {
+                    // If an OS file drag starts slightly after yarn appeared, seamlessly switch to cursor-visible file push
                     suppressYarnThisDrag = true;
                     switchYarnToFilePush();
                 }
-            } else if (!fileDragging && !suppressYarnThisDrag) {
+            } else if (!fileDragging && !resizeDragging && !suppressYarnThisDrag) {
                 long long dx = pt.x - dragOrigin.x;
                 long long dy = pt.y - dragOrigin.y;
                 long long distSq = dx * dx + dy * dy;
-                bool activeDrag = (yarnMode == YarnMode::HideOnFileDrag) ? isActiveFileDrag() : false;
-                if (activeDrag) {
+                bool activeResize = dragOriginIsResizeBorder || isWindowMoveSizeActive();
+                bool activeDrag = (!activeResize && yarnMode == YarnMode::HideOnFileDrag) ? isActiveFileDrag() : false;
+                if (activeResize && distSq >= 4) {
+                    // Grabbing a window border/titlebar: never show yarn, never hide resize arrows, play tug animation!
+                    suppressYarnThisDrag = true;
+                    updateMonitorFor(pt);
+                    double dipX = (pt.x - monRect.left) / dpiScale;
+                    double dipY = (pt.y - monRect.top) / dpiScale;
+                    ensureController(dipX, dipY, now);
+                    ctrl->pointerMove(dipX, dipY, now);
+                    beginResizeTug();
+                } else if (activeDrag) {
                     // Real OS file drag confirmed: hide yarn with zero flash & enter Stretch push pose
                     suppressYarnThisDrag = true;
                     updateMonitorFor(pt);
@@ -1302,6 +1371,9 @@ struct App {
         if (fileDragging && !filePushGrabbed) {
             filePushGrabbed = ctrl->grab(0.0, 0.0);
         }
+        if (resizeDragging && !resizeTugGrabbed) {
+            resizeTugGrabbed = ctrl->setResizeTug(true);
+        }
 
         // Yarn ball window (only allocated & shown while dragging or fading out)
         if (yarnActive) {
@@ -1401,8 +1473,10 @@ struct App {
         dragging = false;
         fileDragging = false;
         filePushGrabbed = false;
+        resizeDragging = false;
+        resizeTugGrabbed = false;
         hasOrigin = hasPrevPt = false;
-        dragOriginIsFileArea = suppressYarnThisDrag = false;
+        dragOriginIsFileArea = dragOriginIsResizeBorder = suppressYarnThisDrag = false;
         inLowPowerTier.store(false, std::memory_order_relaxed);
         wakeSignaled.store(false, std::memory_order_relaxed);
         yarnHeld = false;
@@ -1635,6 +1709,14 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_app->savePrefs();
                         if (!g_app->suspended && g_app->drawn) g_app->applyCursor(g_app->dragging, true);
                         break;
+                    case IDM_CUR_LASER_DOT:
+                        g_app->cursorStyle = cat::CursorStyle::LaserDot;
+                        g_app->wandBx = g_app->wandBy = g_app->wandBvx = g_app->wandBvy = 0.0;
+                        g_app->wandQx = g_app->wandQy = 0;
+                        g_app->wandInited = false;
+                        g_app->savePrefs();
+                        if (!g_app->suspended && g_app->drawn) g_app->applyCursor(g_app->dragging, true);
+                        break;
                     case IDM_CUR_NATIVE:
                         g_app->cursorStyle = cat::CursorStyle::SystemNative;
                         g_app->savePrefs();
@@ -1841,6 +1923,31 @@ int runRenderCursors(const std::wstring& outPath) {
               << ") W=" << (maxX - minX + 1) << " H=" << (maxY - minY + 1)
               << (clipped ? " CLIPPED!" : " ok") << "\n";
         }
+    }
+    // Also render extra cursor sheet (LaserDot + 5 green resize arrows + 5 red resize arrows) alongside outPath
+    {
+        constexpr int COLS = 6, ROWS = 2;
+        cat::Canvas2D ex;
+        ex.resize(CELL * COLS, CELL * ROWS, nullptr);
+        ex.clear();
+        for (int row = 0; row < ROWS; ++row) {
+            for (int col = 0; col < COLS; ++col) {
+                double x0 = col * CELL, y0 = row * CELL;
+                bool dark = ((row + col) & 1) == 1;
+                ex.setFillStyle(dark ? cat::RGBA::fromHex(0x2B2D30) : cat::RGBA::fromHex(0xF3F4F6));
+                ex.beginPath();
+                ex.moveTo(x0, y0); ex.lineTo(x0 + CELL, y0); ex.lineTo(x0 + CELL, y0 + CELL); ex.lineTo(x0, y0 + CELL);
+                ex.closePath(); ex.fill();
+                double sc = 4.0;
+                if (col == 0) {
+                    if (row == 0) cat::LaserCursor::drawCatnipWand(ex, x0, y0, sc, 0.0, 0.0);
+                    else cat::LaserCursor::drawLaserDot(ex, x0, y0, sc);
+                } else {
+                    cat::LaserCursor::drawResizeArrow(ex, x0, y0, sc, col - 1, row == 1);
+                }
+            }
+        }
+        savePremulBgraAsPng(getExeDir() + L"\\build\\cursors_extra.png", ex.pixels(), CELL * COLS, CELL * ROWS, false);
     }
     return savePremulBgraAsPng(outPath, c.pixels(), W, H, false) ? 0 : 1;
 }
@@ -2112,6 +2219,47 @@ int runSelfTest(HINSTANCE hInst) {
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
     }
 
+    // Verify responsive dizzy triggers (both fast circle swirl & relaxed back-and-forth flick) + resize tug (Issue #8)
+    bool dizzyOk = true;
+    {
+        // 1) Fast circular swirl (~2.2 tight circles in 650ms) must trigger SpinFall
+        cat::CatController cc(500.0, 400.0, 0.78, false);
+        cc.setBounds(2560.0, 1440.0);
+        double ct = 2000.0;
+        bool gotSpinCircle = false;
+        for (int i = 0; i < 42; ++i) {
+            ct += 16.0;
+            double ang = i * 0.36;
+            cc.pointerMove(500.0 + std::cos(ang) * 75.0, 400.0 + std::sin(ang) * 75.0, ct);
+            auto out = cc.update(0.016, ct);
+            if (std::strcmp(out.state, "spinFall") == 0) { gotSpinCircle = true; break; }
+        }
+        if (!gotSpinCircle) dizzyOk = false;
+
+        // 2) Fast slightly-curved back-and-forth shake (3.5 cycles in 600ms) must trigger SpinFall
+        cat::CatController sc2(500.0, 400.0, 0.78, false);
+        sc2.setBounds(2560.0, 1440.0);
+        double st2 = 2000.0;
+        bool gotSpinShake = false;
+        for (int i = 0; i < 40; ++i) {
+            st2 += 16.0;
+            double ph = i * 0.55;
+            sc2.pointerMove(500.0 + std::sin(ph) * 90.0, 400.0 + std::cos(ph * 2.0) * 18.0, st2);
+            auto out = sc2.update(0.016, st2);
+            if (std::strcmp(out.state, "spinFall") == 0) { gotSpinShake = true; break; }
+        }
+        if (!gotSpinShake) dizzyOk = false;
+
+        // 3) Window-resize helper tug pose engages and drops cleanly
+        if (!sc2.setResizeTug(false)) dizzyOk = false;
+        cat::CatController rc(500.0, 400.0, 0.78, false);
+        rc.setBounds(2560.0, 1440.0);
+        if (!rc.setResizeTug(true)) dizzyOk = false;
+        auto rout = rc.update(0.016, 2016.0);
+        if (std::strcmp(rout.state, "stretch") != 0) dizzyOk = false;
+        rc.setResizeTug(false);
+    }
+
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
@@ -2130,6 +2278,7 @@ int runSelfTest(HINSTANCE hInst) {
         << " yarn_z_ok=" << (yarnZOk ? "true" : "false")
         << " capture_hide_ok=" << (captureHideOk ? "true" : "false")
         << " prefs_ok=" << (prefsOk ? "true" : "false")
+        << " dizzy_ok=" << (dizzyOk ? "true" : "false")
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
         << " user_delta=" << static_cast<long>(usrAfter - usrBefore)
         << " private_kb=" << (pmc.PrivateUsage / 1024)
@@ -2137,7 +2286,7 @@ int runSelfTest(HINSTANCE hInst) {
         << "\n";
 
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
-        !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk) return 3;
+        !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk || !dizzyOk) return 3;
     return 0;
 }
 
