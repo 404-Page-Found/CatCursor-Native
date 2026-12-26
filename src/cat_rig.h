@@ -37,6 +37,8 @@ public:
         bool outline = true;
         bool rim = true;
         bool fx = true;
+        double clipNoteAlpha = 0.0; // >0: cat holds a tiny sticker paper note in mouth (Ctrl+C)
+        double clipNoteToss = 0.0;  // 0..1: tossing note forward on Ctrl+V paste
     };
 
     CatRig() {
@@ -98,6 +100,7 @@ public:
 
         drawFace(ctx, rig, Q, pal, G, hi);
         if (opts.rim) drawRim(ctx, G, rig, pal);
+        if (opts.clipNoteAlpha > 0.01) drawClipNote(ctx, rig, Q, opts.clipNoteAlpha, opts.clipNoteToss);
 
         if (opts.fx) {
             double localView[4];
@@ -2380,6 +2383,89 @@ private:
                 }
             }
         }
+        ctx.restore();
+    }
+
+    // Tiny flat-sticker paper note held in mouth on Ctrl+C and tossed forward on Ctrl+V (zero allocations!)
+    void drawClipNote(Canvas2D& ctx, const SolvedRig& rig, const CatPose& Q, double alpha, double toss) const {
+        double a = clamp(alpha, 0.0, 1.0);
+        double t = clamp(toss, 0.0, 1.0);
+        // Anchor just below the cat's muzzle/chin in 3D skull space so the big eyes stay 100% unobstructed
+        Vec3 mouthLocal{0.0, -12.5, SKULL[2] * 1.15};
+        Vec3 mouthW = rig.hp(mouthLocal.x, mouthLocal.y, mouthLocal.z);
+        Vec3 fwd = nrm({rig.hz.x, 0.0, rig.hz.z}, {0.0, 0.0, 1.0});
+        double flyDist = 30.0 * (1.0 - (1.0 - t) * (1.0 - t));
+        double arcY = 12.0 * std::sin(PI * t);
+        Vec3 noteW{mouthW.x + fwd.x * flyDist, mouthW.y + arcY, mouthW.z + fwd.z * flyDist};
+        Proj2 p = project(noteW);
+
+        // Hide cleanly if cat faces away from camera while still holding note in mouth
+        double facing = project(rig.hz).depth / HEAD_SCALE;
+        double vis = (t > 0.02) ? 1.0 : smooth(facing, -0.12, 0.25);
+        double totalAlpha = a * vis;
+        if (totalAlpha <= 0.02) return;
+
+        double sway = std::sin(Q.tail.phase * 0.6 + t * 5.0) * 6.0 * DEG;
+        double tilt = (0.16 * (fwd.x >= 0.0 ? 1.0 : -1.0)) + sway + t * 0.45 * (fwd.x >= 0.0 ? 1.0 : -1.0);
+        double sc = mix(1.0, 0.72, t);
+        constexpr double hw = 5.6, hh = 6.8, fold = 3.0;
+
+        ctx.save();
+        ctx.setGlobalAlpha(ctx.globalAlpha() * totalAlpha);
+        ctx.translate(p.x, p.y);
+        ctx.rotate(tilt);
+        ctx.scale(sc, sc);
+
+        auto tracePage = [&](double pad) {
+            double w = hw + pad, h = hh + pad, f = fold;
+            ctx.beginPath();
+            ctx.moveTo(-w, -h);
+            ctx.lineTo(w - f, -h);
+            ctx.lineTo(w, -h + f);
+            ctx.lineTo(w, h);
+            ctx.lineTo(-w, h);
+            ctx.closePath();
+        };
+
+        // Soft drop shadow
+        ctx.save();
+        ctx.translate(0.9, 1.3);
+        ctx.setFillStyle(RGBA{0, 0, 0, 42});
+        tracePage(1.8);
+        ctx.fill();
+        ctx.restore();
+
+        // Warm off-white sticker outline (#F6F6F3 — matches cat & wand!)
+        ctx.setFillStyle(COL_STICKER);
+        tracePage(1.7);
+        ctx.fill();
+
+        // Crisp paper sheet body + subtle dark-warm edge so it pops against white fur
+        ctx.setFillStyle(RGBA::fromHex(0xFFFDF7));
+        ctx.setStrokeStyle(RGBA::fromHex(0xB8ADA0));
+        ctx.setLineWidth(0.9);
+        tracePage(0.0);
+        ctx.fill();
+        ctx.stroke();
+
+        // Folded top-right corner triangle
+        ctx.setFillStyle(RGBA::fromHex(0xE2D9CC));
+        ctx.beginPath();
+        ctx.moveTo(hw - fold, -hh);
+        ctx.lineTo(hw - fold, -hh + fold);
+        ctx.lineTo(hw, -hh + fold);
+        ctx.closePath();
+        ctx.fill();
+
+        // Tiny stylized text lines on the mini paper note
+        ctx.setStrokeStyle(RGBA::fromHex(0x8D8275));
+        ctx.setLineWidth(1.0);
+        ctx.beginPath();
+        ctx.moveTo(-3.4, -1.6); ctx.lineTo(1.8, -1.6);
+        ctx.moveTo(-3.4,  1.1); ctx.lineTo(3.2,  1.1);
+        ctx.moveTo(-3.4,  3.7); ctx.lineTo(2.2,  3.7);
+        ctx.stroke();
+
         ctx.restore();
     }
 

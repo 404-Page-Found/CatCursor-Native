@@ -25,6 +25,11 @@ enum class ClipId {
     Stretch,
     Meow,
     Roll,
+    PounceWiggle,
+    BigStretch,
+    HeadShake,
+    GroomPaw,
+    TailChase,
     Count
 };
 
@@ -77,10 +82,15 @@ public:
             case ClipId::PawBoth:  return evalPawBoth(t, yaw);
             case ClipId::SpinFall: return evalSpinFall(t);
             case ClipId::Purr360:  return evalPurr360(t);
-            case ClipId::Stretch:  return evalStretchAt(t, 0.0);
-            case ClipId::Meow:     return evalMeowClip(t);
-            case ClipId::Roll:     return evalRoll(t);
-            default:               return evalIdle(t);
+            case ClipId::Stretch:      return evalStretchAt(t, 0.0);
+            case ClipId::Meow:         return evalMeowClip(t);
+            case ClipId::Roll:         return evalRoll(t);
+            case ClipId::PounceWiggle: return evalPounceWiggle(t);
+            case ClipId::BigStretch:   return evalBigStretch(t);
+            case ClipId::HeadShake:    return evalHeadShake(t);
+            case ClipId::GroomPaw:     return evalGroomPaw(t);
+            case ClipId::TailChase:    return evalTailChase(t);
+            default:                   return evalIdle(t);
         }
     }
 
@@ -382,9 +392,14 @@ private:
             {ClipId::PawBoth,  "pawBoth",  0.52, false, 0.0,         PAW_HIT, 0.0,      REACH_Z},
             {ClipId::SpinFall, "spinFall", 3.6,  false, 0.0,         0.0,     0.0,      0.0},
             {ClipId::Purr360,  "purr360",  2.6,  false, 0.0,         0.0,     0.0,      0.0},
-            {ClipId::Stretch,  "stretch",  2.8,  true,  0.0,         0.0,     0.0,      0.0},
-            {ClipId::Meow,     "meow",     1.1,  false, 0.0,         0.0,     0.0,      0.0},
-            {ClipId::Roll,     "roll",     0.64, true,  0.0,         0.0,     0.0,      0.0},
+            {ClipId::Stretch,      "stretch",      2.8,  true,  0.0,         0.0,     0.0,      0.0},
+            {ClipId::Meow,         "meow",         1.1,  false, 0.0,         0.0,     0.0,      0.0},
+            {ClipId::Roll,         "roll",         0.64, true,  0.0,         0.0,     0.0,      0.0},
+            {ClipId::PounceWiggle, "pounceWiggle", 0.42, false, 0.0,         0.0,     0.0,      0.0},
+            {ClipId::BigStretch,   "bigStretch",   1.05, false, 0.0,         0.0,     0.0,      0.0},
+            {ClipId::HeadShake,    "headShake",    0.45, false, 0.0,         0.0,     0.0,      0.0},
+            {ClipId::GroomPaw,     "groomPaw",     2.1,  false, 0.0,         0.0,     0.0,      0.0},
+            {ClipId::TailChase,    "tailChase",    1.65, false, 0.0,         0.0,     0.0,      0.0},
         }};
 
         // yq (idle base)
@@ -932,6 +947,121 @@ private:
         V.root.y = 2.0 * g;
         V.shadow.scale = 1.0 - 0.06 * g;
         return V;
+    }
+
+    // 3) Pounce butt-wiggle crouch before a long dash (0.36s, unmistakable playful wiggle!)
+    CatPose evalPounceWiggle(double q) const {
+        CatPose p = idle0_;
+        double env = win(q, 0.0, 1.0, 0.14);
+        double wig = std::sin(q * 3.0 * TAU) * env;
+        p.chest.y = mix(p.chest.y, 13.5, env);
+        p.chest.z = mix(p.chest.z, 16.0, env);
+        p.pelvis.y = mix(p.pelvis.y, 34.0, env);
+        p.pelvis.z = mix(p.pelvis.z, -19.0, env);
+        p.pelvis.x += wig * 6.6;
+        p.pelvis.roll += wig * 18.0 * DEG;
+        p.head.y = mix(p.head.y, 29.5, env);
+        p.head.z = mix(p.head.z, 25.5, env);
+        p.head.pitch = mix(p.head.pitch, -10.0 * DEG, env);
+        p.earL.pitch = p.earR.pitch = 18.0 * DEG * env;
+        p.earL.splay = p.earR.splay = 14.0 * DEG * env;
+        p.legFL = {11.5, 0.0, 22.0, 0.0};
+        p.legFR = {-11.5, 0.0, 22.0, 0.0};
+        p.legBL = {12.0 + wig * 1.8, std::max(0.0, wig) * 2.8, -19.5, 0.0};
+        p.legBR = {-12.0 + wig * 1.8, std::max(0.0, -wig) * 2.8, -19.5, 0.0};
+        p.tail.lift = mix(p.tail.lift, 52.0 * DEG, env);
+        p.tail.side = -wig * 38.0 * DEG;
+        p.tail.curlSide = -wig * 32.0 * DEG;
+        p.tail.curlUp = 26.0 * DEG;
+        p.eyes.open = mix(1.0, 1.18, env);
+        return p;
+    }
+
+    // 4a) Morning bow-and-arch big stretch after waking from sleep (1.05s)
+    CatPose evalBigStretch(double q) const {
+        CatPose p = idle0_;
+        double bow  = win(q, 0.02, 0.56, 0.14);
+        double arch = win(q, 0.52, 0.96, 0.15);
+        // Phase 1: front paws slide forward, chest drops low, rump & tail lift high
+        p.chest.y  += -13.0 * bow + 7.5 * arch;
+        p.chest.z  +=   3.5 * bow - 3.0 * arch;
+        p.pelvis.y +=   8.0 * bow + 5.5 * arch;
+        p.pelvis.z +=  -6.0 * bow + 4.5 * arch;
+        p.head.y   += -17.0 * bow + 3.0 * arch;
+        p.head.z   +=   6.0 * bow - 3.5 * arch;
+        p.head.pitch += -12.0 * DEG * bow + 16.0 * DEG * arch;
+        p.earL.pitch = p.earR.pitch = 14.0 * DEG * bow + 8.0 * DEG * arch;
+        p.earL.splay = p.earR.splay = 10.0 * DEG * bow;
+        p.legFL.z += 16.0 * bow - 3.5 * arch;
+        p.legFR.z += 16.0 * bow - 3.5 * arch;
+        p.legBL.z += -5.0 * bow + 4.5 * arch;
+        p.legBR.z += -5.0 * bow + 4.5 * arch;
+        p.tail.lift   = mix(p.tail.lift, 84.0 * DEG, std::max(bow, arch));
+        p.tail.curlUp = mix(p.tail.curlUp, 42.0 * DEG, bow) + 22.0 * DEG * arch;
+        p.eyes.happy  = 0.85 * std::max(bow, arch);
+        p.eyes.open   = 1.0 - 0.85 * std::max(bow, arch);
+        // Tiny satisfied yawn mid-stretch
+        p.mouth.open  = 0.42 * bump(q, 0.36, 0.16);
+        return p;
+    }
+
+    // 4b) Crisp head-and-ear fluff shake after a long sprint (0.45s)
+    CatPose evalHeadShake(double q) const {
+        CatPose p = idle0_;
+        headShake(p, q, 0.04, 0.92, 3.5);
+        double env = win(q, 0.04, 0.92, 0.14);
+        p.chest.roll += std::sin(q * 3.5 * TAU) * 5.0 * DEG * env;
+        p.earL.splay += 18.0 * DEG * env;
+        p.earR.splay += 18.0 * DEG * env;
+        p.eyes.open = 1.0 - 0.85 * env;
+        p.tail.wave = 0.25 * env;
+        p.tail.phase = q * 2.0 * TAU;
+        return p;
+    }
+
+    // 5a) Seated paw-lick / face-wash idle easter egg (2.1s)
+    CatPose evalGroomPaw(double q) const {
+        CatPose p = sitBase_;
+        double lift = win(q, 0.06, 0.92, 0.16);
+        double rub  = std::sin(q * 3.0 * TAU) * win(q, 0.18, 0.84, 0.12);
+        p.chest.roll += -6.0 * DEG * lift;
+        p.head.yaw   = mix(p.head.yaw, 18.0 * DEG, lift) + rub * 8.0 * DEG;
+        p.head.pitch = mix(p.head.pitch, 16.0 * DEG, lift) - rub * 6.0 * DEG;
+        p.head.roll  = mix(p.head.roll, 14.0 * DEG, lift) + rub * 5.0 * DEG;
+        p.earL.pitch = 10.0 * DEG * lift;
+        p.earR.pitch = 6.0 * DEG * lift;
+        // Raise left front paw smoothly to cheek and gently wipe 3 times
+        p.legFL.x = mix(p.legFL.x, 5.0, lift) + rub * 1.8;
+        p.legFL.y = mix(0.0, 29.0, lift) + rub * 4.5;
+        p.legFL.z = mix(p.legFL.z, 23.0, lift);
+        p.legFL.curl = 0.88 * lift;
+        p.eyes.happy = 0.85 * lift;
+        p.eyes.open  = 1.0 - 0.85 * lift;
+        p.tail.side += 6.0 * DEG * std::sin(q * TAU);
+        return p;
+    }
+
+    // 5b) Playful curious chase-own-tail spin in place (1.65s)
+    CatPose evalTailChase(double q) const {
+        CatPose p = idle0_;
+        double env = win(q, 0.04, 0.95, 0.12);
+        double spin = ss(0.05, 0.95, q) * TAU;
+        p.root.yaw += spin;
+        turnSteps(p, spin, TAU * 0.45, 0.5, 11.0, env);
+        p.pelvis.z += -2.0 * env;
+        p.chest.y  += -3.0 * env;
+        p.head.yaw   += 56.0 * DEG * env;
+        p.head.pitch += 14.0 * DEG * env;
+        p.head.roll  += -10.0 * DEG * env;
+        p.earL.pitch = p.earR.pitch = 8.0 * DEG * env;
+        p.tail.lift  = mix(p.tail.lift, 42.0 * DEG, env);
+        p.tail.side  = 58.0 * DEG * env;
+        p.tail.curlSide = 48.0 * DEG * env;
+        p.tail.wave  = 0.45 * env;
+        p.tail.phase = -q * 4.0 * TAU;
+        p.eyes.lookX = 0.9 * env;
+        p.eyes.open  = mix(1.0, 1.12, env);
+        return p;
     }
 
     std::array<ClipMeta, static_cast<size_t>(ClipId::Count)> metas_{};

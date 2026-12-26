@@ -59,6 +59,7 @@ constexpr UINT IDM_CUR_LASER_DOT     = 1033;
 constexpr UINT IDM_AUTO_FS           = 1035;
 constexpr UINT IDM_AUTOSTART         = 1036;
 constexpr UINT IDM_HIDE_CAPTURE      = 1037;
+constexpr UINT IDM_FUN_ANIMS         = 1038;
 constexpr UINT IDM_YARN_ALWAYS       = 1040;
 constexpr UINT IDM_YARN_HIDE_FILE    = 1041;
 constexpr UINT IDM_YARN_OFF          = 1042;
@@ -504,6 +505,17 @@ bool isFullscreenOrGameActive() {
     return isWindowFullscreen(GetForegroundWindow());
 }
 
+// Fast O(1) check whether the OS cursor is currently Wait (IDC_WAIT) or AppStarting (IDC_APPSTARTING).
+// Works across both native and custom SetSystemCursor modes because each slot keeps its own unique HCURSOR!
+bool isSystemBusyCursor() {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return false;
+    HCURSOR hWait = LoadCursorW(nullptr, IDC_WAIT);
+    HCURSOR hApp  = LoadCursorW(nullptr, IDC_APPSTARTING);
+    return (ci.hCursor == hWait || ci.hCursor == hApp);
+}
+
 // True when Windows is inside a modal window resize/move loop (zero cross-process messages!)
 bool isWindowMoveSizeActive() {
     GUITHREADINFO gti{};
@@ -620,19 +632,26 @@ struct App {
     YarnMode yarnMode = YarnMode::HideOnFileDrag;
     bool autoPauseFullscreen = true;
     bool hideFromCapture = false;
+    bool funAnimations = true;
     bool userPaused = false;
     bool autoPaused = false;
     bool suspended = false;
     bool closing = false;
     bool drawn = false;
     bool selfTest = false;
+    bool clipListening = false;
 
     // Monitor state
     HMONITOR curMon = nullptr;
     RECT monRect{};
+    RECT workRect{};
     double dpiScale = 1.0;
     double viewW = 1920.0, viewH = 1080.0;
     int monHz = 60;
+    double lastBusyPollMs = 0.0;
+    double busySinceMs = 0.0;
+    bool prevCtrlCopyDown = false;
+    bool prevCtrlPasteDown = false;
 
     // Pointer / drag state
     bool hasOrigin = false;
@@ -732,6 +751,10 @@ struct App {
         if (f >> hc && (hc == 0 || hc == 1)) {
             hideFromCapture = (hc != 0);
         }
+        int fa = 1;
+        if (f >> fa && (fa == 0 || fa == 1)) {
+            funAnimations = (fa != 0);
+        }
         return true;
     }
 
@@ -742,7 +765,8 @@ struct App {
           << sizeVal << "\n" << fpsCap << "\n" << static_cast<int>(cursorStyle) << "\n"
           << (autoPauseFullscreen ? 1 : 0) << "\n"
           << static_cast<int>(yarnMode) << "\n"
-          << (hideFromCapture ? 1 : 0) << "\n";
+          << (hideFromCapture ? 1 : 0) << "\n"
+          << (funAnimations ? 1 : 0) << "\n";
         f.flush();
         return f.good();
     }
@@ -776,6 +800,7 @@ struct App {
         if (readDword(L"AutoPauseFullscreen", v) && v <= 1) { autoPauseFullscreen = (v != 0); anyLoaded = true; }
         if (readDword(L"YarnMode", v) && v <= 2) { yarnMode = static_cast<YarnMode>(v); anyLoaded = true; }
         if (readDword(L"HideFromCapture", v) && v <= 1) { hideFromCapture = (v != 0); anyLoaded = true; }
+        if (readDword(L"FunAnimations", v) && v <= 1) { funAnimations = (v != 0); anyLoaded = true; }
         RegCloseKey(key);
         return anyLoaded;
     }
@@ -802,6 +827,7 @@ struct App {
         writeDword(L"AutoPauseFullscreen", autoPauseFullscreen ? 1u : 0u);
         writeDword(L"YarnMode", static_cast<DWORD>(yarnMode));
         writeDword(L"HideFromCapture", hideFromCapture ? 1u : 0u);
+        writeDword(L"FunAnimations", funAnimations ? 1u : 0u);
         RegCloseKey(key);
         return ok;
     }
@@ -999,6 +1025,7 @@ struct App {
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fpsMenu), L"帧率上限");
         }
         AppendMenuW(menu, MF_STRING | (autoPauseFullscreen ? MF_CHECKED : MF_UNCHECKED), IDM_AUTO_FS, L"全屏/游戏自动静默");
+        AppendMenuW(menu, MF_STRING | (funAnimations ? MF_CHECKED : MF_UNCHECKED), IDM_FUN_ANIMS, L"趣味互动彩蛋");
         AppendMenuW(menu, MF_STRING | (hideFromCapture ? MF_CHECKED : MF_UNCHECKED), IDM_HIDE_CAPTURE, L"截图/录屏时隐藏");
         AppendMenuW(menu, MF_STRING | (isAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED), IDM_AUTOSTART, L"开机自启动");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1011,6 +1038,8 @@ struct App {
         TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, msgHwnd, nullptr);
         PostMessageW(msgHwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
+        // Trim one-time menu UI pages so working set stays ultra-low (~3-5 MB)
+        SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
     }
 
     void updateSpriteSizes() {
@@ -1038,8 +1067,10 @@ struct App {
         mi.cbSize = sizeof(mi);
         if (GetMonitorInfoW(mon, &mi)) {
             monRect = mi.rcMonitor;
+            workRect = mi.rcWork;
         } else {
             monRect = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+            workRect = monRect;
         }
         dpiScale = getMonitorDpiScale(mon);
         monHz = getMonitorRefreshHz(mon);
@@ -1071,6 +1102,7 @@ struct App {
         if (!ctrl) {
             ctrl = std::make_unique<cat::CatController>(dipX, dipY, sizeVal / 100.0, false);
             ctrl->setBounds(viewW, viewH);
+            ctrl->setFunAnimations(funAnimations);
             lastTickMs = now - 16.0;
         }
     }
@@ -1313,6 +1345,24 @@ struct App {
             ctrl->setScale(sizeVal / 100.0);
             ctrl->pointerMove(dipX, dipY, now);
         }
+
+        // Zero-hook rising-edge detection for Ctrl+C/X (backup to WM_CLIPBOARDUPDATE) and Ctrl+V paste!
+        if (!selfTest && funAnimations && ctrl) {
+            bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool copyDown = ctrlDown && (((GetAsyncKeyState('C') & 0x8000) != 0) || ((GetAsyncKeyState('X') & 0x8000) != 0));
+            bool pasteDown = ctrlDown && ((GetAsyncKeyState('V') & 0x8000) != 0);
+            if (copyDown && !prevCtrlCopyDown) {
+                ctrl->onClipboardCopy(now);
+            }
+            if (pasteDown && !prevCtrlPasteDown) {
+                ctrl->onClipboardPaste(now);
+            }
+            prevCtrlCopyDown = copyDown;
+            prevCtrlPasteDown = pasteDown;
+        } else {
+            prevCtrlCopyDown = false;
+            prevCtrlPasteDown = false;
+        }
     }
 
     void renderFrame(double now) {
@@ -1338,7 +1388,33 @@ struct App {
         lastTickMs = now;
 
         ctrl->setScale(sizeVal / 100.0);
+        ctrl->setFunAnimations(funAnimations);
+
+        // 1) Low-frequency (250ms) OS busy cursor check -> seated Loading spinner (zero overhead)
+        if (!selfTest && funAnimations && (now - lastBusyPollMs >= 250.0)) {
+            lastBusyPollMs = now;
+            if (isSystemBusyCursor()) {
+                if (busySinceMs == 0.0) busySinceMs = now;
+                ctrl->setSystemLoading(now - busySinceMs >= 150.0);
+            } else {
+                busySinceMs = 0.0;
+                ctrl->setSystemLoading(false);
+            }
+        } else if (!funAnimations) {
+            busySinceMs = 0.0;
+            ctrl->setSystemLoading(false);
+        }
+
         const auto& p = ctrl->update(dt, now);
+
+        // 7) Zero-API taskbar edge perch check: if cursor rests near the bottom taskbar edge, dangle tail!
+        if (!selfTest && funAnimations && (monRect.bottom - workRect.bottom) >= 16) {
+            double workBottomDip = static_cast<double>(workRect.bottom - monRect.top) / dpiScale;
+            bool nearBottomTaskbar = (std::fabs(p.hotY - workBottomDip) <= 55.0) && (p.hotY <= workBottomDip + 22.0);
+            ctrl->setEdgePerch(nearBottomTaskbar);
+        } else if (!selfTest) {
+            ctrl->setEdgePerch(false);
+        }
         updateWandBend(p.hotX, p.hotY, dt, now);
 
         // Compute subpixel-exact physical top-left of the size-adaptive DIP cat window
@@ -1363,6 +1439,8 @@ struct App {
         opts.coat = coat;
         opts.hasView = true;
         opts.view[0] = 0.0; opts.view[1] = 0.0; opts.view[2] = viewW; opts.view[3] = viewH;
+        opts.clipNoteAlpha = p.clipNoteAlpha;
+        opts.clipNoteToss = p.clipNoteToss;
         rig.draw(ctx, p.pose, opts);
         ctx.restore();
 
@@ -1503,6 +1581,7 @@ struct App {
             if (drawn && (!activeEvent || WaitForSingleObject(activeEvent, 0) != WAIT_OBJECT_0)) {
                 applyCursor(false, true);
             }
+            if (funAnimations && ctrl) ctrl->meow(0.65);
             updateTrayTip(L"猫猫光标");
             armNextTimer(now);
         }
@@ -1654,6 +1733,16 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) g_app->showTrayMenu();
             }
             return 0;
+        case WM_CLIPBOARDUPDATE:
+            if (g_app && !g_app->suspended && !g_app->closing && g_app->funAnimations && g_app->ctrl) {
+                g_app->ctrl->onClipboardCopy(nowMs());
+                if (g_app->inLowPowerTier.load(std::memory_order_relaxed)) {
+                    g_app->inLowPowerTier.store(false, std::memory_order_relaxed);
+                    g_app->wakeSignaled.store(false, std::memory_order_relaxed);
+                    g_app->armNextTimer(nowMs());
+                }
+            }
+            return 0;
         case WM_APP_MOUSE:
             if (g_app) g_app->handleMouseEvents(nowMs());
             return 0;
@@ -1739,6 +1828,12 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_app->autoPauseFullscreen = !g_app->autoPauseFullscreen;
                         g_app->savePrefs();
                         g_app->checkFullscreen();
+                        break;
+                    case IDM_FUN_ANIMS:
+                        g_app->funAnimations = !g_app->funAnimations;
+                        if (g_app->ctrl) g_app->ctrl->setFunAnimations(g_app->funAnimations);
+                        g_app->savePrefs();
+                        redrawNow = true;
                         break;
                     case IDM_HIDE_CAPTURE:
                         g_app->hideFromCapture = !g_app->hideFromCapture;
@@ -1836,6 +1931,11 @@ int runRenderSamples(const std::wstring& outDir) {
         {L"19_jianzhou_sleep.png", cat::CatCoat::Jianzhou, cat::ClipId::Sleep,    0.40, -22 * cat::DEG, false},
         {L"20_jianzhou_meow.png",  cat::CatCoat::Jianzhou, cat::ClipId::Meow,     0.35, -20 * cat::DEG, false},
         {L"21_jianzhou_yarn.png",  cat::CatCoat::Jianzhou, cat::ClipId::Stretch,  0.25, -45 * cat::DEG, true},
+        {L"22_pounce_wiggle.png",  cat::CatCoat::Calico,   cat::ClipId::PounceWiggle, 0.35, -45 * cat::DEG, false},
+        {L"23_big_stretch.png",    cat::CatCoat::Calico,   cat::ClipId::BigStretch,   0.32, -45 * cat::DEG, false},
+        {L"24_head_shake.png",     cat::CatCoat::Jianzhou, cat::ClipId::HeadShake,    0.35, -35 * cat::DEG, false},
+        {L"25_groom_paw.png",      cat::CatCoat::Jianzhou, cat::ClipId::GroomPaw,     0.45, -30 * cat::DEG, false},
+        {L"26_tail_chase.png",     cat::CatCoat::Orange,   cat::ClipId::TailChase,    0.40, -45 * cat::DEG, false},
     };
 
     for (const auto& s : samples) {
@@ -1853,6 +1953,19 @@ int runRenderSamples(const std::wstring& outDir) {
         opts.coat = s.coat;
         opts.hasView = true;
         opts.view[0] = 0; opts.view[1] = 0; opts.view[2] = 300; opts.view[3] = 300;
+        if (wcscmp(s.filename, L"10_calico_frontL.png") == 0) {
+            // Also emit a dedicated clipboard-note sample right alongside the standard samples
+            cat::CatRig::DrawOpts noteOpts = opts;
+            noteOpts.clipNoteAlpha = 1.0;
+            noteOpts.clipNoteToss = 0.0;
+            rig.draw(canvas, pose, noteOpts);
+            canvas.restore();
+            savePremulBgraAsPng(outDir + L"\\27_clip_note.png", canvas.pixels(), W, H, true);
+            canvas.resetState();
+            canvas.clear();
+            canvas.save();
+            canvas.scale(DPI, DPI);
+        }
         rig.draw(canvas, pose, opts);
 
         if (s.withYarn) {
@@ -2006,8 +2119,8 @@ int runSelfTest(HINSTANCE hInst) {
     app.coat = cat::CatCoat::Jianzhou;
     stepAt(p, "");
 
-    // Also verify calm/sleep state progression and motionTier() == 2
-    for (int f = 0; f < 260; ++f) {
+    // Also verify full calm/groom/lieDown/sleep progression reaches motionTier() == 2 (30Hz low-power)
+    for (int f = 0; f < 400; ++f) {
         t += 20.0;
         app.renderFrame(t);
     }
@@ -2260,6 +2373,125 @@ int runSelfTest(HINSTANCE hInst) {
         rc.setResizeTug(false);
     }
 
+    // Verify all 8 new playful animations/triggers (zero-overhead procedural clips & signals)
+    bool funAnimsOk = true;
+    unsigned funMask = 0;
+    {
+        // bit 0: Loading cursor trigger -> "loading"
+        cat::CatController fc(500.0, 400.0, 0.78, false);
+        fc.setBounds(2560.0, 1440.0);
+        fc.setSystemLoading(true);
+        double ft = 3000.0;
+        for (int i = 0; i < 20; ++i) { ft += 16.0; fc.update(0.016, ft); }
+        if (std::strcmp(fc.update(0.016, ft + 16.0).state, "loading") == 0) funMask |= (1u << 0);
+        else funAnimsOk = false;
+        fc.setSystemLoading(false);
+
+        // bit 1: Rapid triple-click -> "meow"
+        cat::CatController mc2(500.0, 400.0, 0.78, false);
+        mc2.setBounds(2560.0, 1440.0);
+        mc2.press(cat::PawSide::Left, 500.0, 400.0, 3100.0);
+        mc2.press(cat::PawSide::Left, 500.0, 400.0, 3220.0);
+        mc2.press(cat::PawSide::Left, 500.0, 400.0, 3340.0);
+        bool sawMeowFx = false;
+        for (int i = 0; i < 15; ++i) {
+            if (mc2.update(0.016, 3360.0 + i * 16.0).pose.fx.meow > 0.2) { sawMeowFx = true; break; }
+        }
+        if (sawMeowFx) funMask |= (1u << 1);
+        else funAnimsOk = false;
+
+        // bit 2: Realistic continuous 125Hz mouse flick after calm Idle stillness -> PounceWiggle!
+        cat::CatController pc(400.0, 400.0, 0.78, false);
+        pc.setBounds(2560.0, 1440.0);
+        double pt2 = 4000.0;
+        for (int i = 0; i < 30; ++i) { pt2 += 16.0; pc.update(0.016, pt2); }
+        bool sawPounceIdle = false;
+        for (int i = 1; i <= 25; ++i) {
+            pt2 += 8.0; // realistic 125Hz continuous flick (~500 DIP in 200ms)
+            pc.pointerMove(400.0 + i * 22.0, 400.0, pt2);
+            auto pwOut = pc.update(0.008, pt2);
+            if (std::strcmp(pwOut.state, "pounceWiggle") == 0) { sawPounceIdle = true; break; }
+        }
+        if (sawPounceIdle) funMask |= (1u << 2);
+        else funAnimsOk = false;
+
+        // bit 3: Realistic continuous 125Hz mouse flick while cat is Sitting -> PounceWiggle!
+        cat::CatController ps(400.0, 400.0, 0.78, false);
+        ps.setBounds(2560.0, 1440.0);
+        double pst = 4500.0;
+        for (int i = 0; i < 80; ++i) { pst += 16.0; ps.update(0.016, pst); } // now Sitting
+        bool sawPounceSit = false;
+        for (int i = 1; i <= 25; ++i) {
+            pst += 8.0;
+            ps.pointerMove(400.0 + i * 24.0, 400.0, pst);
+            auto pwOut = ps.update(0.008, pst);
+            if (std::strcmp(pwOut.state, "pounceWiggle") == 0) { sawPounceSit = true; break; }
+        }
+        if (sawPounceSit) funMask |= (1u << 3);
+        else funAnimsOk = false;
+
+        // bit 4 & bit 5: Realistic continuous 125Hz head-boop (Idle slow/medium poke, Sitting poke, Sleeping poke) + no false trigger when still!
+        auto testHeadBoop = [](int settleFrames, int pokeSteps) {
+            cat::CatController hc(500.0, 400.0, 0.78, false);
+            hc.setBounds(2560.0, 1440.0);
+            double ht = 5000.0;
+            cat::CatController::FrameOut hBase{};
+            for (int i = 0; i < settleFrames; ++i) {
+                ht += 16.0;
+                hBase = hc.update(0.016, ht);
+                // Must NEVER false-trigger startle while cursor is stationary!
+                if (hBase.pose.root.y > 8.0) return false;
+            }
+            double yawH = hBase.pose.root.yaw;
+            double hx = hBase.pose.chest.x + (hBase.pose.head.x - hBase.pose.chest.x) * 0.85;
+            double hy = hBase.pose.chest.y + (hBase.pose.head.y - hBase.pose.chest.y) * 0.85 + hBase.pose.root.y;
+            double hz = hBase.pose.chest.z + (hBase.pose.head.z - hBase.pose.chest.z) * 0.85;
+            double wxH = hx * std::cos(yawH) + hz * std::sin(yawH);
+            double wzH = -hx * std::sin(yawH) + hz * std::cos(yawH);
+            double headTargetX = hBase.x + wxH * 0.78;
+            double headTargetY = hBase.y + (wzH * cat::CatRig::SE - hy * cat::CatRig::CE) * 0.78;
+            bool sawStartleHop = false;
+            for (int i = 1; i <= pokeSteps + 24; ++i) {
+                ht += 8.0;
+                double frac = std::min(1.0, static_cast<double>(i) / pokeSteps);
+                double px = 500.0 + (headTargetX - 500.0) * frac;
+                double py = 400.0 + (headTargetY - 400.0) * frac;
+                hc.pointerMove(px, py, ht);
+                auto ho = hc.update(0.008, ht);
+                if (std::strcmp(ho.state, "pounceWiggle") == 0) return false; // head poke must NOT get hijacked by pounceWiggle!
+                if (ho.pose.root.y > 14.0 && ho.pose.earL.splay > 20.0 * cat::DEG) { sawStartleHop = true; break; }
+            }
+            return sawStartleHop;
+        };
+        if (testHeadBoop(20, 26) && testHeadBoop(260, 18)) funMask |= (1u << 4); else funAnimsOk = false; // Idle (~210ms casual poke) + Sleeping poke
+        if (testHeadBoop(80, 24)) funMask |= (1u << 5); else funAnimsOk = false; // Sitting casual poke without pounce hijack
+
+        // bit 6: Clipboard copy (holds mini note + hop) & Ctrl+V paste (double-paw forward toss) + taskbar perch + 5 clips
+        cat::CatController cp(500.0, 400.0, 0.78, false);
+        cp.setBounds(2560.0, 1440.0);
+        double tt = 6000.0;
+        cp.update(0.016, tt);
+        bool clipOk = true;
+        cp.onClipboardCopy(tt + 32.0);
+        auto cpOut = cp.update(0.016, tt + 48.0);
+        if (cpOut.clipNoteAlpha < 0.9 || cpOut.clipNoteToss > 0.01) clipOk = false;
+        cp.onClipboardPaste(tt + 80.0);
+        auto psOut = cp.update(0.016, tt + 96.0);
+        if (psOut.clipNoteToss <= 0.0 || std::strcmp(psOut.state, "pawBoth") != 0) clipOk = false;
+        tt += 96.0;
+        for (int i = 0; i < 32; ++i) { tt += 16.0; psOut = cp.update(0.016, tt); }
+        if (psOut.clipNoteAlpha > 0.02 || psOut.clipNoteToss > 0.01) clipOk = false;
+        cp.setEdgePerch(true);
+        for (cat::ClipId cid : {cat::ClipId::PounceWiggle, cat::ClipId::BigStretch,
+                                cat::ClipId::HeadShake, cat::ClipId::GroomPaw, cat::ClipId::TailChase}) {
+            cp.trigger(cid);
+            auto co = cp.update(0.016, tt + 16.0);
+            if (!std::isfinite(co.pose.head.y) || !std::isfinite(co.pose.tail.lift)) clipOk = false;
+        }
+        if (LoadCursorW(nullptr, IDC_WAIT) == LoadCursorW(nullptr, IDC_ARROW)) clipOk = false;
+        if (clipOk) funMask |= (1u << 6); else funAnimsOk = false;
+    }
+
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
@@ -2279,6 +2511,8 @@ int runSelfTest(HINSTANCE hInst) {
         << " capture_hide_ok=" << (captureHideOk ? "true" : "false")
         << " prefs_ok=" << (prefsOk ? "true" : "false")
         << " dizzy_ok=" << (dizzyOk ? "true" : "false")
+        << " fun_anims_ok=" << (funAnimsOk ? "true" : "false")
+        << " fun_mask=" << funMask
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
         << " user_delta=" << static_cast<long>(usrAfter - usrBefore)
         << " private_kb=" << (pmc.PrivateUsage / 1024)
@@ -2286,7 +2520,8 @@ int runSelfTest(HINSTANCE hInst) {
         << "\n";
 
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
-        !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk || !dizzyOk) return 3;
+        !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk ||
+        !dizzyOk || !funAnimsOk) return 3;
     return 0;
 }
 
@@ -2472,6 +2707,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
 
     app.addTrayIcon();
+    app.clipListening = (AddClipboardFormatListener(app.msgHwnd) != FALSE);
     SetTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK, 500, nullptr);
 
     // High-resolution waitable timer (Windows 10 1803+ / Windows 11)
@@ -2542,6 +2778,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     // Clean teardown & restore cursor
     app.closing = true;
+    if (app.clipListening) { RemoveClipboardFormatListener(app.msgHwnd); app.clipListening = false; }
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
     if (app.waitTimer) { CancelWaitableTimer(app.waitTimer); CloseHandle(app.waitTimer); }
     app.uninstallMouseHook();
