@@ -948,7 +948,7 @@ struct App {
         if (yarnMenu) {
             AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::HideOnFileDrag ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_HIDE_FILE, L"拖动文件时隐藏 (推荐)");
             AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::Always         ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_ALWAYS,    L"始终显示");
-            AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::Disabled       ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_OFF,       L"全部关闭");
+            AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::Disabled       ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_OFF,       L"关闭毛线球 (仅伸爪推动)");
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(yarnMenu), L"拖动毛线球");
         }
         HMENU fpsMenu = CreatePopupMenu();
@@ -1128,7 +1128,7 @@ struct App {
                     hasOrigin = true;
                     dragOrigin = ev.pt;
                     dragOriginIsFileArea = (yarnMode == YarnMode::HideOnFileDrag) ? isFileDragOrigin(ev.pt) : false;
-                    suppressYarnThisDrag = (yarnMode == YarnMode::Disabled);
+                    suppressYarnThisDrag = false;
                     ctrl->press(cat::PawSide::Left, dipX, dipY, now);
                     break;
                 case WM_LBUTTONUP:
@@ -1178,9 +1178,9 @@ struct App {
                 long long dx = pt.x - dragOrigin.x;
                 long long dy = pt.y - dragOrigin.y;
                 if (dx * dx + dy * dy >= 9) {
-                    if (yarnMode == YarnMode::Disabled) {
-                        suppressYarnThisDrag = true;
-                    } else if (shouldSuppressYarnDrag()) {
+                    if (shouldSuppressYarnDrag()) {
+                        // Both Disabled mode (any drag: sliders/windows/files) and HideOnFileDrag (file drags)
+                        // hide the yarn ball, keep the cursor visible, and play the front-paw Stretch push pose.
                         suppressYarnThisDrag = true;
                         updateMonitorFor(pt);
                         double dipX = (pt.x - monRect.left) / dpiScale;
@@ -1972,24 +1972,34 @@ int runSelfTest(HINSTANCE hInst) {
         if (std::hypot(newPhysX - oldPhysX, newPhysY - oldPhysY) > 1.0) remapOk = false;
     }
 
-    // Verify YarnMode suppression + file-push paw animation logic (Issue #5)
+    // Verify YarnMode suppression + Stretch front-paw push animation for both HideOnFileDrag & Disabled (Issues #5, #6)
     bool yarnModeOk = true;
     {
         if (app.yarnMode != YarnMode::HideOnFileDrag) yarnModeOk = false; // default must be HideOnFileDrag
+
+        auto verifyPushOnly = [&]() {
+            if (!app.shouldSuppressYarnDrag()) { yarnModeOk = false; return; }
+            app.beginFilePush();
+            t += 16.0;
+            app.renderFrame(t);
+            if (app.yarnActive || !app.fileDragging || !app.filePushGrabbed) yarnModeOk = false;
+            if (std::strcmp(app.ctrl->update(0.016, t + 16.0).state, "stretch") != 0) yarnModeOk = false;
+            app.releaseBallFromInput(center, t + 32.0);
+            if (app.fileDragging) yarnModeOk = false;
+        };
+
+        // 1) Disabled mode: any drag (sliders/windows/files) suppresses yarn and plays Stretch push pose
         app.yarnMode = YarnMode::Disabled;
-        if (!app.shouldSuppressYarnDrag()) yarnModeOk = false;
+        app.dragOriginIsFileArea = false;
+        verifyPushOnly();
+
+        // 2) HideOnFileDrag mode on file area: suppresses yarn and plays Stretch push pose
         app.yarnMode = YarnMode::HideOnFileDrag;
         app.dragOriginIsFileArea = true;
-        if (!app.shouldSuppressYarnDrag()) yarnModeOk = false;
-        // Simulate file drag: yarn hidden, cat enters front-paw push ("stretch") pose, then drops cleanly
-        app.beginFilePush();
-        t += 16.0;
-        app.renderFrame(t);
-        if (app.yarnActive || !app.fileDragging || !app.filePushGrabbed) yarnModeOk = false;
-        if (std::strcmp(app.ctrl->update(0.016, t + 16.0).state, "stretch") != 0) yarnModeOk = false;
-        app.releaseBallFromInput(center, t + 32.0);
-        if (app.fileDragging) yarnModeOk = false;
+        verifyPushOnly();
         app.dragOriginIsFileArea = false;
+
+        // 3) Always mode: does not suppress yarn
         app.yarnMode = YarnMode::Always;
         if (app.shouldSuppressYarnDrag()) yarnModeOk = false;
     }
