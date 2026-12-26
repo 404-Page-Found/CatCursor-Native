@@ -523,7 +523,7 @@ bool isFileDragOrigin(POINT pt) {
     if (wcscmp(clsRoot, L"Progman") == 0 || wcscmp(clsRoot, L"WorkerW") == 0) {
         return true;
     }
-    // Windows Explorer & standard file open/save dialog file views
+    // Windows Explorer (Win10 + Win11 XAML tabs) & standard file open/save dialog file views
     bool explorerRoot = (wcscmp(clsRoot, L"CabinetWClass") == 0 ||
                          wcscmp(clsRoot, L"ExploreWClass") == 0 ||
                          wcscmp(clsRoot, L"#32770") == 0);
@@ -533,6 +533,14 @@ bool isFileDragOrigin(POINT pt) {
             wcscmp(clsHit, L"SysTreeView32") == 0 ||
             wcscmp(clsHit, L"UIItemsView") == 0) {
             return true;
+        }
+        // Win11 Explorer XAML content host (exclude top title/tab bar so window dragging still feels normal)
+        if (root && (wcscmp(clsHit, L"Microsoft.UI.Content.DesktopChildSiteBridge") == 0 ||
+                     wcscmp(clsHit, L"Windows.UI.Input.InputSite.WindowClass") == 0)) {
+            RECT rr{};
+            if (GetWindowRect(root, &rr) && pt.y >= rr.top + 60) {
+                return true;
+            }
         }
     }
     // Popular third-party file managers
@@ -574,7 +582,7 @@ struct App {
     int sizeVal = 78; // 55, 78, 116
     int fpsCap = 0;   // 0 = auto (up to monitor Hz, adaptive 30Hz calm), 60, 30
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
-    YarnMode yarnMode = YarnMode::Always;
+    YarnMode yarnMode = YarnMode::HideOnFileDrag;
     bool autoPauseFullscreen = true;
     bool hideFromCapture = false;
     bool userPaused = false;
@@ -599,6 +607,8 @@ struct App {
     bool hasPrevPt = false;
     POINT prevPt{};
     bool dragging = false;
+    bool fileDragging = false;
+    bool filePushGrabbed = false;
     bool yarnActive = false;
     bool yarnHeld = false;
     bool yarnGrabbed = false;
@@ -936,8 +946,8 @@ struct App {
         }
         HMENU yarnMenu = CreatePopupMenu();
         if (yarnMenu) {
+            AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::HideOnFileDrag ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_HIDE_FILE, L"拖动文件时隐藏 (推荐)");
             AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::Always         ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_ALWAYS,    L"始终显示");
-            AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::HideOnFileDrag ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_HIDE_FILE, L"拖动文件时隐藏");
             AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::Disabled       ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_OFF,       L"全部关闭");
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(yarnMenu), L"拖动毛线球");
         }
@@ -1047,12 +1057,34 @@ struct App {
         yarn.releaseVelocity();
     }
 
+    void beginFilePush() {
+        fileDragging = true;
+        filePushGrabbed = ctrl ? ctrl->grab(0.0, 0.0) : false;
+    }
+
+    // Smoothly hide yarn & restore cursor when an OS file drag image appears mid-drag,
+    // while keeping the cat's cute front-paw push pose (matching the original web demo!).
+    void switchYarnToFilePush() {
+        if (dragging) {
+            dragging = false;
+            if (drawn) applyCursor(false, true);
+        }
+        yarnHeld = false;
+        yarnActive = false;
+        yarnGrabbed = false;
+        yarnZState = 0;
+        yarnWin.hide(true);
+        beginFilePush();
+    }
+
     void cancelYarnImmediately() {
         if (dragging) {
             dragging = false;
             if (drawn) applyCursor(false, true);
         }
-        if (yarnHeld && ctrl) ctrl->drop();
+        if ((yarnHeld || fileDragging) && ctrl) ctrl->drop();
+        fileDragging = false;
+        filePushGrabbed = false;
         yarnHeld = false;
         yarnActive = false;
         yarnGrabbed = false;
@@ -1064,6 +1096,11 @@ struct App {
         hasOrigin = false;
         dragOriginIsFileArea = false;
         suppressYarnThisDrag = false;
+        if (fileDragging) {
+            fileDragging = false;
+            filePushGrabbed = false;
+            if (ctrl) ctrl->drop();
+        }
         if (!dragging) return;
         dragging = false;
         applyCursor(false, true);
@@ -1131,17 +1168,26 @@ struct App {
             if (GetAsyncKeyState(VK_LBUTTON) >= 0) {
                 releaseBallFromInput(pt, now);
             } else if (dragging) {
-                // If an OS file drag image appears slightly after the 3px threshold, hide yarn & restore wand immediately
+                // If an OS file drag image appears slightly after the 3px threshold, hide yarn & restore wand
+                // while keeping the cat pushing the file with both front paws!
                 if (yarnMode == YarnMode::HideOnFileDrag && isSystemDragImageVisible()) {
                     suppressYarnThisDrag = true;
-                    cancelYarnImmediately();
+                    switchYarnToFilePush();
                 }
-            } else if (!suppressYarnThisDrag) {
+            } else if (!fileDragging && !suppressYarnThisDrag) {
                 long long dx = pt.x - dragOrigin.x;
                 long long dy = pt.y - dragOrigin.y;
                 if (dx * dx + dy * dy >= 9) {
-                    if (shouldSuppressYarnDrag()) {
+                    if (yarnMode == YarnMode::Disabled) {
                         suppressYarnThisDrag = true;
+                    } else if (shouldSuppressYarnDrag()) {
+                        suppressYarnThisDrag = true;
+                        updateMonitorFor(pt);
+                        double dipX = (pt.x - monRect.left) / dpiScale;
+                        double dipY = (pt.y - monRect.top) / dpiScale;
+                        ensureController(dipX, dipY, now);
+                        ctrl->pointerMove(dipX, dipY, now);
+                        beginFilePush();
                     } else {
                         dragging = true;
                         if (drawn) applyCursor(true, true);
@@ -1220,6 +1266,10 @@ struct App {
         ctx.restore();
 
         catWin.present(physX, physY, 255);
+
+        if (fileDragging && !filePushGrabbed) {
+            filePushGrabbed = ctrl->grab(0.0, 0.0);
+        }
 
         // Yarn ball window (only allocated & shown while dragging or fading out)
         if (yarnActive) {
@@ -1317,6 +1367,8 @@ struct App {
         }
         suspended = wantSuspend;
         dragging = false;
+        fileDragging = false;
+        filePushGrabbed = false;
         hasOrigin = hasPrevPt = false;
         dragOriginIsFileArea = suppressYarnThisDrag = false;
         inLowPowerTier.store(false, std::memory_order_relaxed);
@@ -1920,14 +1972,23 @@ int runSelfTest(HINSTANCE hInst) {
         if (std::hypot(newPhysX - oldPhysX, newPhysY - oldPhysY) > 1.0) remapOk = false;
     }
 
-    // Verify YarnMode suppression logic
+    // Verify YarnMode suppression + file-push paw animation logic (Issue #5)
     bool yarnModeOk = true;
     {
+        if (app.yarnMode != YarnMode::HideOnFileDrag) yarnModeOk = false; // default must be HideOnFileDrag
         app.yarnMode = YarnMode::Disabled;
         if (!app.shouldSuppressYarnDrag()) yarnModeOk = false;
         app.yarnMode = YarnMode::HideOnFileDrag;
         app.dragOriginIsFileArea = true;
         if (!app.shouldSuppressYarnDrag()) yarnModeOk = false;
+        // Simulate file drag: yarn hidden, cat enters front-paw push ("stretch") pose, then drops cleanly
+        app.beginFilePush();
+        t += 16.0;
+        app.renderFrame(t);
+        if (app.yarnActive || !app.fileDragging || !app.filePushGrabbed) yarnModeOk = false;
+        if (std::strcmp(app.ctrl->update(0.016, t + 16.0).state, "stretch") != 0) yarnModeOk = false;
+        app.releaseBallFromInput(center, t + 32.0);
+        if (app.fileDragging) yarnModeOk = false;
         app.dragOriginIsFileArea = false;
         app.yarnMode = YarnMode::Always;
         if (app.shouldSuppressYarnDrag()) yarnModeOk = false;
