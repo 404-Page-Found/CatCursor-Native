@@ -10,8 +10,9 @@
 namespace cat {
 
 enum class CursorStyle : int {
-    CatnipWand   = 0, // 绿色逗猫棒（支持随鼠标移动 2D 弹性弯曲晃动）
-    SystemNative = 1  // 保留系统原指针
+    CatnipWand       = 0, // 绿色逗猫棒（随鼠标移动弹性弯曲）
+    SystemNative     = 1, // 保留系统原指针
+    CatnipWandStatic = 2  // 绿色逗猫棒（静态零切换开销）
 };
 
 // Pure Win32 + software AA green wire cat teaser wand cursor with 2D elastic spring-bend cache.
@@ -25,9 +26,14 @@ public:
         32648, 32649, 32650, 32651
     };
 
-    // Quantized 2D bend grid: qx in [-4..+4] (9 levels), qy in [-2..+2] (5 levels) -> 45 states max (~400 KB)
-    static constexpr int QX_HALF = 4;
-    static constexpr int QY_HALF = 2;
+    // High-frequency cursors updated during live wand bending (arrow, I-beam, hand -> cuts 78.6% SetSystemCursor calls)
+    static constexpr std::array<DWORD, 3> BEND_CURSOR_IDS = {
+        32512, 32513, 32649
+    };
+
+    // Quantized 2D bend grid: qx in [-3..+3] (7 levels), qy in [-1..+1] (3 levels) -> 21 states max (~190 KB)
+    static constexpr int QX_HALF = 3;
+    static constexpr int QY_HALF = 1;
     static constexpr int QX_CNT  = QX_HALF * 2 + 1;
     static constexpr int QY_CNT  = QY_HALF * 2 + 1;
 
@@ -259,8 +265,9 @@ public:
         c.restore();
     }
 
-    // Lazily cached hardware cursor bank so repeated bend states cost ZERO re-rasterization
-    static bool apply(bool hidden, CursorStyle style = CursorStyle::CatnipWand, int qx = 0, int qy = 0) {
+    // Lazily cached hardware cursor bank so repeated bend states cost ZERO re-rasterization.
+    // fullSync=true updates all 14 system cursor slots; fullSync=false updates only the 3 active slots for smooth sway.
+    static bool apply(bool hidden, CursorStyle style = CursorStyle::CatnipWand, int qx = 0, int qy = 0, bool fullSync = true) {
         if (style == CursorStyle::SystemNative) {
             return restore();
         }
@@ -277,6 +284,10 @@ public:
             }
             tmpl = cache().hiddenTmpl;
         } else {
+            if (style == CursorStyle::CatnipWandStatic) {
+                qx = 0;
+                qy = 0;
+            }
             qx = std::clamp(qx, -QX_HALF, QX_HALF);
             qy = std::clamp(qy, -QY_HALF, QY_HALF);
             int idx = (qy + QY_HALF) * QX_CNT + (qx + QX_HALF);
@@ -289,16 +300,23 @@ public:
         }
         if (!tmpl) return false;
 
-        bool ok = true;
-        for (DWORD id : CURSOR_IDS) {
-            HICON copy = CopyIcon(tmpl);
-            if (!copy || !SetSystemCursor(static_cast<HCURSOR>(copy), id)) {
-                if (copy) DestroyIcon(copy);
-                ok = false;
-                break;
+        auto replaceIds = [&](const DWORD* ids, size_t count) {
+            bool ok = true;
+            for (size_t i = 0; i < count; ++i) {
+                HICON copy = CopyIcon(tmpl);
+                if (!copy || !SetSystemCursor(static_cast<HCURSOR>(copy), ids[i])) {
+                    if (copy) DestroyIcon(copy);
+                    ok = false;
+                    break;
+                }
             }
+            return ok;
+        };
+
+        if (fullSync || hidden || style == CursorStyle::CatnipWandStatic) {
+            return replaceIds(CURSOR_IDS.data(), CURSOR_IDS.size());
         }
-        return ok;
+        return replaceIds(BEND_CURSOR_IDS.data(), BEND_CURSOR_IDS.size());
     }
 
     static void cleanupCache() {

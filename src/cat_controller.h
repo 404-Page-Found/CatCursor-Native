@@ -67,6 +67,57 @@ public:
         }
     }
 
+    // Smoothly remap all internal coordinates when crossing between monitors (zero cross-screen teleport).
+    void remapMonitor(double oldLeft, double oldTop, double oldDpi,
+                      double newLeft, double newTop, double newDpi,
+                      double newW, double newH) {
+        if (!(oldDpi > 0.0) || !(newDpi > 0.0)) {
+            setBounds(newW, newH);
+            return;
+        }
+        auto mapDipX = [&](double ox) { return (ox * oldDpi + (oldLeft - newLeft)) / newDpi; };
+        auto mapDipY = [&](double oy) { return (oy * oldDpi + (oldTop - newTop)) / newDpi; };
+        auto mapWorldX = [&](double wx) { return wq(mapDipX(toScrX(wx))); };
+        auto mapWorldZ = [&](double wz) { return Bq(mapDipY(toScrY(wz))); };
+
+        PA_ = newW > 0 ? newW : 1e30;
+        Uq_ = newH > 0 ? newH : 1e30;
+
+        t_.x = mapWorldX(t_.x); t_.z = mapWorldZ(t_.z);
+        C_.x = mapWorldX(C_.x); C_.z = mapWorldZ(C_.z);
+        MV_  = mapWorldX(MV_);  M_   = mapWorldZ(M_);
+        if (pA_.hasH) { pA_.hx = mapWorldX(pA_.hx); pA_.hz = mapWorldZ(pA_.hz); }
+        if (mA_.active) { mA_.x = mapWorldX(mA_.x); mA_.z = mapWorldZ(mA_.z); }
+        if (IA_.active) {
+            IA_.px = mapDipX(IA_.px); IA_.py = mapDipY(IA_.py);
+            IA_.x  = mapWorldX(IA_.x); IA_.z = mapWorldZ(IA_.z);
+        }
+        if (j_.active && j_.hasH) { j_.hx = mapWorldX(j_.hx); j_.hz = mapWorldZ(j_.hz); }
+        for (int i = 0; i < 4; ++i) {
+            if (!feet_[i].inited) continue;
+            feet_[i].x = mapWorldX(feet_[i].x);
+            feet_[i].z = mapWorldZ(feet_[i].z);
+            if (feet_[i].stepping) {
+                feet_[i].step.x = mapWorldX(feet_[i].step.x);
+                feet_[i].step.z = mapWorldZ(feet_[i].step.z);
+                if (feet_[i].step.hasTarget) {
+                    feet_[i].step.tx = mapWorldX(feet_[i].step.tx);
+                    feet_[i].step.tz = mapWorldZ(feet_[i].step.tz);
+                }
+            }
+        }
+        RA_.x = clamp(mapDipX(RA_.x), 0.0, PA_);
+        RA_.y = clamp(mapDipY(RA_.y), 0.0, Uq_);
+        Sq_.x = mapDipX(Sq_.x);
+        Sq_.y = mapDipY(Sq_.y);
+        for (auto& pt : RA_.hist) {
+            pt.x = mapDipX(pt.x);
+            pt.y = mapDipY(pt.y);
+        }
+        shake_.reset();
+        hasLastOut_ = false;
+    }
+
     void setScale(double s) {
         if (!(s > 0.0) || s == GA_) return;
         double ox = wq(RA_.x), oz = Bq(RA_.y);
@@ -924,8 +975,9 @@ private:
     }
 
     void startDash() {
-        double dist = std::hypot(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z) - oA_;
-        w_ = {true, 0.0, clamp(dist / 0.3, 500.0, 9000.0)};
+        double dist = std::max(0.0, std::hypot(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z) - oA_);
+        double curSpd = std::min(std::hypot(l_.x, l_.z), 900.0);
+        w_ = {true, std::max(curSpd, 220.0), clamp(dist / 0.32, 650.0, 2600.0)};
     }
 
     void checkShake(double nowMs) {
@@ -1016,8 +1068,8 @@ private:
         double S = target.x - t_.x, U = target.z - t_.z;
         double m = std::hypot(S, U); if (m < 1e-6) m = 1e-6;
         double D = std::hypot(vel.x, vel.z * FQ);
-        if (!P_ && L_ > 7.0 && D > 110.0 && eV_ == 0.0 && !Z_.active) P_ = true;
-        if (P_ && (D < 70.0 || eV_ > 0.0 || S * vel.x + U * vel.z > 0.3 * oA_ * std::hypot(vel.x, vel.z))) P_ = false;
+        if (!P_ && L_ > 7.0 && D > 110.0 && eV_ == 0.0 && !Z_.active && m < 1.25 * oA_) P_ = true;
+        if (P_ && (D < 70.0 || eV_ > 0.0 || m > 1.35 * oA_ || S * vel.x + U * vel.z > 0.3 * oA_ * std::hypot(vel.x, vel.z))) P_ = false;
         double u = mix(0.045, 0.115, ss(150.0, 420.0, D)) * (1.0 - eV_);
         double k = vel.x * u, f = vel.z * u;
         double v = std::hypot(k, f), BA = 1.6 * oA_;
@@ -1048,17 +1100,23 @@ private:
         } else if (m > oA_) {
             double x = m - oA_, gA;
             if (w_.active) {
-                w_.max = std::max(w_.max, x / 0.35);
-                w_.v = std::min({w_.v + w_.max / 0.07 * dt, w_.max, x / 0.055 + 40.0});
+                w_.max = std::min(2600.0, std::max(w_.max, x / 0.35));
+                w_.v = std::min({w_.v + std::max(w_.max / 0.09, 3600.0) * dt, w_.max, x / 0.065 + 60.0});
                 gA = std::max(0.0, x - w_.v * dt);
                 if (gA < 5.0) w_.active = false;
             } else {
-                gA = std::min(x * std::exp(-dt / 0.026), 34.0);
+                // Smooth velocity-bounded chase (eliminates hard 34-unit leash teleport on sharp turns/flicks)
+                double targetSpd = mix(720.0, 2400.0, ss(35.0, 380.0, x));
+                chaseV_ = std::min(targetSpd, chaseV_ + 6800.0 * dt);
+                double wantStep = x * (1.0 - std::exp(-dt / 0.028));
+                double maxStep = chaseV_ * dt;
+                gA = std::max(0.0, x - std::min(wantStep, maxStep));
             }
             t_.x += S / m * (x - gA);
             t_.z += U / m * (x - gA);
         } else {
             w_.active = false;
+            chaseV_ = std::max(720.0, chaseV_ * std::exp(-dt / 0.08));
         }
 
         if (!Z_.active && !w_.active) {
@@ -1369,6 +1427,7 @@ private:
     Vec2 t_{0, 0}, l_{0, 0}, C_{0, 0};
     double q_ = HA, V_ = 0.0, r_ = 0.0, g_ = HA;
     struct { bool active = false; double v = 0, max = 0; } w_;
+    double chaseV_ = 720.0;
     double L_ = 0.0, EA_ = 0.0;
     bool P_ = false;
     struct { bool active = false; double to = 0, w = 0; } Z_;
