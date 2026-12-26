@@ -503,10 +503,23 @@ bool isFullscreenOrGameActive() {
     return isWindowFullscreen(GetForegroundWindow());
 }
 
-// Fast O(1) Win32 check for an active OLE/Shell file drag thumbnail overlay window
-bool isSystemDragImageVisible() {
+// True ONLY when Windows is actively performing a real OLE/Shell drag (never triggers on blank-area marquee selection).
+bool isActiveFileDrag() {
     HWND h = FindWindowW(L"SysDragImage", nullptr);
-    return h != nullptr && IsWindowVisible(h);
+    if (h != nullptr && IsWindowVisible(h)) return true;
+
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (GetGUIThreadInfo(0, &gti) && gti.hwndCapture) {
+        wchar_t cls[128]{};
+        if (GetClassNameW(gti.hwndCapture, cls, static_cast<int>(std::size(cls))) > 0) {
+            if (wcscmp(cls, L"CLIPBRDWNDCLASS") == 0 ||
+                wcscmp(cls, L"OleMainThreadWndClass") == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // Detects whether a drag started inside Desktop / Explorer / file dialog / common file manager list areas
@@ -602,6 +615,7 @@ struct App {
     // Pointer / drag state
     bool hasOrigin = false;
     POINT dragOrigin{};
+    double dragDownMs = 0.0;
     bool dragOriginIsFileArea = false;
     bool suppressYarnThisDrag = false;
     bool hasPrevPt = false;
@@ -1127,6 +1141,7 @@ struct App {
                 case WM_LBUTTONDOWN:
                     hasOrigin = true;
                     dragOrigin = ev.pt;
+                    dragDownMs = now;
                     dragOriginIsFileArea = (yarnMode == YarnMode::HideOnFileDrag) ? isFileDragOrigin(ev.pt) : false;
                     suppressYarnThisDrag = false;
                     ctrl->press(cat::PawSide::Left, dipX, dipY, now);
@@ -1155,10 +1170,10 @@ struct App {
         }
     }
 
-    bool shouldSuppressYarnDrag() const {
+    bool shouldSuppressYarnDrag(bool activeFileDrag) const {
         if (yarnMode == YarnMode::Disabled) return true;
         if (yarnMode == YarnMode::HideOnFileDrag) {
-            return dragOriginIsFileArea || isSystemDragImageVisible();
+            return activeFileDrag;
         }
         return false;
     }
@@ -1168,19 +1183,28 @@ struct App {
             if (GetAsyncKeyState(VK_LBUTTON) >= 0) {
                 releaseBallFromInput(pt, now);
             } else if (dragging) {
-                // If an OS file drag image appears slightly after the 3px threshold, hide yarn & restore wand
-                // while keeping the cat pushing the file with both front paws!
-                if (yarnMode == YarnMode::HideOnFileDrag && isSystemDragImageVisible()) {
+                // If an OS file drag starts slightly after yarn appeared, seamlessly switch to cursor-visible file push
+                if (yarnMode == YarnMode::HideOnFileDrag && isActiveFileDrag()) {
                     suppressYarnThisDrag = true;
                     switchYarnToFilePush();
                 }
             } else if (!fileDragging && !suppressYarnThisDrag) {
                 long long dx = pt.x - dragOrigin.x;
                 long long dy = pt.y - dragOrigin.y;
-                if (dx * dx + dy * dy >= 9) {
-                    if (shouldSuppressYarnDrag()) {
-                        // Both Disabled mode (any drag: sliders/windows/files) and HideOnFileDrag (file drags)
-                        // hide the yarn ball, keep the cursor visible, and play the front-paw Stretch push pose.
+                long long distSq = dx * dx + dy * dy;
+                bool activeDrag = (yarnMode == YarnMode::HideOnFileDrag) ? isActiveFileDrag() : false;
+                if (activeDrag) {
+                    // Real OS file drag confirmed: hide yarn with zero flash & enter Stretch push pose
+                    suppressYarnThisDrag = true;
+                    updateMonitorFor(pt);
+                    double dipX = (pt.x - monRect.left) / dpiScale;
+                    double dipY = (pt.y - monRect.top) / dpiScale;
+                    ensureController(dipX, dipY, now);
+                    ctrl->pointerMove(dipX, dipY, now);
+                    beginFilePush();
+                } else if (distSq >= 9) {
+                    if (shouldSuppressYarnDrag(false)) {
+                        // Disabled mode: any drag (sliders/windows/files) plays Stretch push pose without yarn
                         suppressYarnThisDrag = true;
                         updateMonitorFor(pt);
                         double dipX = (pt.x - monRect.left) / dpiScale;
@@ -1189,14 +1213,22 @@ struct App {
                         ctrl->pointerMove(dipX, dipY, now);
                         beginFilePush();
                     } else {
-                        dragging = true;
-                        if (drawn) applyCursor(true, true);
-                        updateMonitorFor(pt);
-                        double dipX = (pt.x - monRect.left) / dpiScale;
-                        double dipY = (pt.y - monRect.top) / dpiScale;
-                        ensureController(dipX, dipY, now);
-                        ctrl->pointerMove(dipX, dipY, now);
-                        beginYarn(dipX, dipY);
+                        // Inside Desktop/Explorer, wait briefly past the OS drag threshold (~10px or 90ms)
+                        // so real icon drags trigger SysDragImage/OLE before showing yarn, while blank-area drags show yarn!
+                        int waitPx = std::max({GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG), 4}) + 6;
+                        bool pastFileAreaGrace = !dragOriginIsFileArea ||
+                                                 distSq >= static_cast<long long>(waitPx) * waitPx ||
+                                                 (now - dragDownMs >= 90.0);
+                        if (pastFileAreaGrace) {
+                            dragging = true;
+                            if (drawn) applyCursor(true, true);
+                            updateMonitorFor(pt);
+                            double dipX = (pt.x - monRect.left) / dpiScale;
+                            double dipY = (pt.y - monRect.top) / dpiScale;
+                            ensureController(dipX, dipY, now);
+                            ctrl->pointerMove(dipX, dipY, now);
+                            beginYarn(dipX, dipY);
+                        }
                     }
                 }
             }
@@ -1977,8 +2009,8 @@ int runSelfTest(HINSTANCE hInst) {
     {
         if (app.yarnMode != YarnMode::HideOnFileDrag) yarnModeOk = false; // default must be HideOnFileDrag
 
-        auto verifyPushOnly = [&]() {
-            if (!app.shouldSuppressYarnDrag()) { yarnModeOk = false; return; }
+        auto verifyPushOnly = [&](bool simActiveDrag) {
+            if (!app.shouldSuppressYarnDrag(simActiveDrag)) { yarnModeOk = false; return; }
             app.beginFilePush();
             t += 16.0;
             app.renderFrame(t);
@@ -1990,18 +2022,16 @@ int runSelfTest(HINSTANCE hInst) {
 
         // 1) Disabled mode: any drag (sliders/windows/files) suppresses yarn and plays Stretch push pose
         app.yarnMode = YarnMode::Disabled;
-        app.dragOriginIsFileArea = false;
-        verifyPushOnly();
+        verifyPushOnly(false);
 
-        // 2) HideOnFileDrag mode on file area: suppresses yarn and plays Stretch push pose
+        // 2) HideOnFileDrag mode: real file drag suppresses yarn & plays Stretch; blank desktop drag does NOT suppress yarn!
         app.yarnMode = YarnMode::HideOnFileDrag;
-        app.dragOriginIsFileArea = true;
-        verifyPushOnly();
-        app.dragOriginIsFileArea = false;
+        if (app.shouldSuppressYarnDrag(false)) yarnModeOk = false;
+        verifyPushOnly(true);
 
-        // 3) Always mode: does not suppress yarn
+        // 3) Always mode: does not suppress yarn even during file drag
         app.yarnMode = YarnMode::Always;
-        if (app.shouldSuppressYarnDrag()) yarnModeOk = false;
+        if (app.shouldSuppressYarnDrag(true)) yarnModeOk = false;
     }
 
     // Verify 3D depth Z-order between catWin and yarnWin (Issue #4)
