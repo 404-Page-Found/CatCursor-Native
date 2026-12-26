@@ -44,6 +44,7 @@ constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
 constexpr UINT IDM_COAT_BLACK  = 1001;
 constexpr UINT IDM_COAT_ORANGE = 1002;
 constexpr UINT IDM_COAT_CALICO = 1003;
+constexpr UINT IDM_COAT_JIANZHOU = 1004;
 constexpr UINT IDM_SIZE_SMALL  = 1010;
 constexpr UINT IDM_SIZE_MEDIUM = 1011;
 constexpr UINT IDM_SIZE_LARGE  = 1012;
@@ -549,9 +550,10 @@ struct App {
         if (std::getline(f, c) && (f >> s)) {
             if (!c.empty() && c.back() == '\r') c.pop_back();
             if (s == 55 || s == 78 || s == 116) {
-                coat = (c == "orange") ? cat::CatCoat::Orange
-                     : (c == "black")  ? cat::CatCoat::Black
-                                       : cat::CatCoat::Calico;
+                coat = (c == "orange")   ? cat::CatCoat::Orange
+                     : (c == "black")    ? cat::CatCoat::Black
+                     : (c == "jianzhou") ? cat::CatCoat::Jianzhou
+                                         : cat::CatCoat::Calico;
                 sizeVal = s;
             }
             int fc = 0;
@@ -572,9 +574,10 @@ struct App {
     void savePrefs() const {
         std::ofstream f(prefsPath(), std::ios::trunc);
         if (!f) return;
-        const char* coatStr = (coat == cat::CatCoat::Orange) ? "orange"
-                            : (coat == cat::CatCoat::Black)  ? "black"
-                                                             : "calico";
+        const char* coatStr = (coat == cat::CatCoat::Orange)   ? "orange"
+                            : (coat == cat::CatCoat::Black)    ? "black"
+                            : (coat == cat::CatCoat::Jianzhou) ? "jianzhou"
+                                                               : "calico";
         f << coatStr << "\n"
           << sizeVal << "\n" << fpsCap << "\n" << static_cast<int>(cursorStyle) << "\n"
           << (autoPauseFullscreen ? 1 : 0) << "\n";
@@ -711,6 +714,7 @@ struct App {
         addChoice(IDM_COAT_BLACK,  L"黑猫", coat == cat::CatCoat::Black);
         addChoice(IDM_COAT_ORANGE, L"橘猫", coat == cat::CatCoat::Orange);
         addChoice(IDM_COAT_CALICO, L"三花猫", coat == cat::CatCoat::Calico);
+        addChoice(IDM_COAT_JIANZHOU, L"简州猫", coat == cat::CatCoat::Jianzhou);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         addChoice(IDM_SIZE_SMALL,  L"小", sizeVal == 55);
         addChoice(IDM_SIZE_MEDIUM, L"中", sizeVal == 78);
@@ -1143,6 +1147,7 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case IDM_COAT_BLACK:  g_app->coat = cat::CatCoat::Black;  g_app->savePrefs(); redrawNow = true; break;
                     case IDM_COAT_ORANGE: g_app->coat = cat::CatCoat::Orange; g_app->savePrefs(); redrawNow = true; break;
                     case IDM_COAT_CALICO: g_app->coat = cat::CatCoat::Calico; g_app->savePrefs(); redrawNow = true; break;
+                    case IDM_COAT_JIANZHOU: g_app->coat = cat::CatCoat::Jianzhou; g_app->savePrefs(); redrawNow = true; break;
                     case IDM_SIZE_SMALL:  g_app->sizeVal = 55;  g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
                     case IDM_SIZE_MEDIUM: g_app->sizeVal = 78;  g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
                     case IDM_SIZE_LARGE:  g_app->sizeVal = 116; g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
@@ -1249,6 +1254,12 @@ int runRenderSamples(const std::wstring& outDir) {
         {L"13_calico_sleep.png",  cat::CatCoat::Calico, cat::ClipId::Sleep,    0.35, -45 * cat::DEG, false},
         {L"14_calico_meow.png",   cat::CatCoat::Calico, cat::ClipId::Meow,     0.35, -20 * cat::DEG, false},
         {L"15_calico_yarn.png",   cat::CatCoat::Calico, cat::ClipId::Stretch,  0.25, -45 * cat::DEG, true},
+        {L"16_jianzhou_front.png", cat::CatCoat::Jianzhou, cat::ClipId::Idle,     0.0,              0.0, false},
+        {L"17_jianzhou_walk.png",  cat::CatCoat::Jianzhou, cat::ClipId::Walk,     0.30,  54 * cat::DEG, false},
+        {L"18_jianzhou_back.png",  cat::CatCoat::Jianzhou, cat::ClipId::Idle,     0.40, 158 * cat::DEG, false},
+        {L"19_jianzhou_sleep.png", cat::CatCoat::Jianzhou, cat::ClipId::Sleep,    0.40, -22 * cat::DEG, false},
+        {L"20_jianzhou_meow.png",  cat::CatCoat::Jianzhou, cat::ClipId::Meow,     0.35, -20 * cat::DEG, false},
+        {L"21_jianzhou_yarn.png",  cat::CatCoat::Jianzhou, cat::ClipId::Stretch,  0.25, -45 * cat::DEG, true},
     };
 
     for (const auto& s : samples) {
@@ -1386,10 +1397,12 @@ int runSelfTest(HINSTANCE hInst) {
         stepAt(p, act, 0, 120);
         if (std::strcmp(act, "drag") == 0 && !(app.yarnHeld && app.yarnActive)) return 2;
     }
-    // Also exercise orange & calico coats
+    // Exercise the other coats, including Jianzhou's sleeping expression.
     app.coat = cat::CatCoat::Orange;
     stepAt(p, "");
     app.coat = cat::CatCoat::Calico;
+    stepAt(p, "");
+    app.coat = cat::CatCoat::Jianzhou;
     stepAt(p, "");
 
     // Also verify calm/sleep state progression and motionTier() == 2
