@@ -2982,25 +2982,26 @@ int runSelfTest(HINSTANCE hInst) {
         if (app.catAlpha < 250.0) textFadeOk = false;
     }
 
-    // Verify Liquid Glass tray menu renders cleanly in dark & light themes, dispatches real clicks, and leaks 0 handles
+    // Verify TranslucentTB-style cascading Fluent MenuFlyout renders cleanly in dark & light themes,
+    // opens cascading submenus, dispatches real clicks, and leaks 0 GDI/USER handles.
     bool trayMenuOk = true;
     long menuGdiDelta = 0, menuUsrDelta = 0;
     {
         cat::LiquidGlassMenu tm;
         cat::LiquidGlassMenu::State st = app.getTrayMenuState();
         std::vector<uint32_t> pxDark, pxLight;
-        int mw = 0, mh = 0;
-        // First render warms up process-wide GDI font cache (Microsoft YaHei UI / Uniscribe)
-        if (!tm.renderPreview(st, App::makeTrayCmdIds(), app.dpiScale, true, pxDark, mw, mh) || mw < 200 || mh < 300) {
+        int mw = 0, mh = 0, lw = 0, lh = 0;
+        // First render warms up process-wide GDI font / uxtheme cache
+        if (!tm.renderPreview(st, App::makeTrayCmdIds(), app.dpiScale, true, pxDark, mw, mh) || mw < 280 || mh < 300) {
             trayMenuOk = false;
         }
         DWORD gdiM0 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         DWORD usrM0 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
         st.langMode = 2; st.isEnglish = true;
-        if (!tm.renderPreview(st, App::makeTrayCmdIds(), app.dpiScale, false, pxLight, mw, mh) || pxLight.size() != pxDark.size()) {
+        if (!tm.renderPreview(st, App::makeTrayCmdIds(), app.dpiScale, false, pxLight, lw, lh) || lw < 280 || lh < 300) {
             trayMenuOk = false;
         }
-        // Verify real Win32 WM_LBUTTONDOWN + SetCapture + ReleaseCapture/WM_CAPTURECHANGED + WM_LBUTTONUP click dispatch!
+        // Verify real Win32 cascading submenu open + click dispatch + main checkmark toggle + zero leaks!
         UINT clickedCmd = 0;
         int clickCount = 0;
         if (!tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
@@ -3009,27 +3010,39 @@ int runSelfTest(HINSTANCE hInst) {
                      false, false)) {
             trayMenuOk = false;
         } else {
-            // Click first coat segmented pill ("黑猫"/"Black") -> must fire IDM_COAT_BLACK and keep panel open
-            int btnX = static_cast<int>(std::lround(65.0 * app.dpiScale));
-            int btnY = static_cast<int>(std::lround(87.0 * app.dpiScale));
-            SendMessageW(tm.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(btnX, btnY));
-            SendMessageW(tm.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(btnX, btnY));
-            if (clickCount != 1 || clickedCmd != IDM_COAT_BLACK || !tm.isOpen()) trayMenuOk = false;
-            // Click EN pill in the Language row -> must fire IDM_LANG_EN and keep panel open
-            int langX = static_cast<int>(std::lround(265.0 * app.dpiScale));
-            int langY = static_cast<int>(std::lround(496.0 * app.dpiScale));
-            SendMessageW(tm.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(langX, langY));
-            SendMessageW(tm.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(langX, langY));
-            if (clickCount != 2 || clickedCmd != IDM_LANG_EN || !tm.isOpen()) trayMenuOk = false;
-            // Click empty glass area inside card header -> must NOT close panel
-            int hdrX = static_cast<int>(std::lround(120.0 * app.dpiScale));
-            int hdrY = static_cast<int>(std::lround(40.0 * app.dpiScale));
-            SendMessageW(tm.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(hdrX, hdrY));
-            SendMessageW(tm.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(hdrX, hdrY));
+            // 1) Hover submenu row 0 ("Cat Coat") -> must open cascading submenu surface
+            int subRowX = 0, subRowY = 0;
+            if (!tm.getMainSubmenuCenter(0, subRowX, subRowY)) trayMenuOk = false;
+            SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(subRowX, subRowY));
+            if (!tm.isSubOpen() || !tm.subHwnd()) trayMenuOk = false;
+            // 2) Click "Black" inside cascading submenu -> must fire IDM_COAT_BLACK and close both surfaces
+            int subItemX = 0, subItemY = 0;
+            if (!tm.getSubItemCenterByCmd(IDM_COAT_BLACK, subItemX, subItemY)) trayMenuOk = false;
+            SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(subItemX, subItemY));
+            SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(subItemX, subItemY));
+            if (clickCount != 1 || clickedCmd != IDM_COAT_BLACK || tm.isOpen() || tm.isSubOpen()) trayMenuOk = false;
+        }
+        // 3) Re-open main menu, click top padding (stays open), then click main checkmark toggle (IDM_FUN_ANIMS)
+        if (!tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
+                     [&]() { return st; },
+                     [&](UINT cid, bool) { clickedCmd = cid; ++clickCount; },
+                     false, false)) {
+            trayMenuOk = false;
+        } else {
+            int fpsX = 0, fpsY = 0, fsX = 0, fsY = 0;
+            if (!tm.getMainSubmenuCenter(4, fpsX, fpsY) || !tm.getMainItemCenterByCmd(IDM_AUTO_FS, fsX, fsY)) trayMenuOk = false;
+            int divX = fpsX, divY = (fpsY + fsY) / 2;
+            SendMessageW(tm.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(divX, divY));
+            SendMessageW(tm.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(divX, divY));
             if (!tm.isOpen()) trayMenuOk = false;
+            int togX = 0, togY = 0;
+            if (!tm.getMainItemCenterByCmd(IDM_FUN_ANIMS, togX, togY)) trayMenuOk = false;
+            SendMessageW(tm.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(togX, togY));
+            SendMessageW(tm.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(togX, togY));
+            if (clickCount != 2 || clickedCmd != IDM_FUN_ANIMS || tm.isOpen()) trayMenuOk = false;
             tm.close();
         }
-        if (tm.isOpen()) trayMenuOk = false;
+        if (tm.isOpen() || tm.isSubOpen()) trayMenuOk = false;
         DWORD gdiM1 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         DWORD usrM1 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
         menuGdiDelta = static_cast<long>(gdiM1) - static_cast<long>(gdiM0);

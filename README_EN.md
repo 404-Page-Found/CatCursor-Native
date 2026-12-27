@@ -23,25 +23,25 @@ Inspired by [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor
 
 ---
 
-## Quick Start & Tray Control Panel
+## Quick Start & Tray Menu
 
 1. Double-click `CatCursor.exe` to launch.
 2. A minimalist cat icon appears in the Windows system tray:
    - **Double-click tray icon**: Pause & restore the native Windows cursor / resume CatCursor.
-   - **Right-click tray icon**: Open the frosted translucent floating control panel (automatically adapts to dark/light backgrounds; releases all buffers on close for **0 resident overhead & 0 MiB VRAM**):
-     - **Cat Coat**: Switch inline between **Black / Orange / Calico / Jianzhou** with instant live preview.
-     - **Cat Size**: **Small / Medium / Large**.
-     - **Cursor Style**: `Flex` (elastic green catnip wand, default) / `Static` (low-overhead wand) / `Laser` (classic glowing red dot) / `Native` (keep system cursor; automatically shows matching sticker resize arrows on window borders).
-     - **Drag Yarn Ball**: `Hide on File` (default — hides the yarn ball during Explorer/desktop file drags while keeping the cursor visible and showing a cute front-paw push pose) / `Always` / `Push Only` (no yarn ball on any drag, Stretch push animation only).
-     - **Frame Rate Cap**: `Auto` (adaptive up to 120 Hz with CPU headroom) / `60 FPS` / `30 FPS`.
-     - **Toggles**:
+   - **Right-click tray icon**: Open the native Windows 11 Fluent cascading tray menu (uses real-time DWM Acrylic backdrop and native rounded corners on Windows 11, follows system dark/light theme automatically, with a clean frosted fallback on Windows 10/7; releases all buffers on close for **0 resident overhead & 0 MiB VRAM**):
+     - **Cat Coat (submenu)**: **Black / Orange / Calico / Jianzhou** (default: Calico).
+     - **Cat Size (submenu)**: **Small / Medium / Large**.
+     - **Cursor Style (submenu)**: `Catnip Wand (Flex)` (elastic green wand, default) / `Catnip Wand (Static)` (low-overhead wand) / `Red Laser Dot` / `Native Windows Cursor` (keeps system cursor; automatically shows matching sticker resize arrows on window borders).
+     - **Drag Yarn Ball (submenu)**: `Hide on File Drag` (default — hides the yarn ball during Explorer/desktop file drags while keeping the cursor visible and showing a cute front-paw push pose) / `Always Show` / `Off (Push Pose Only)` (no yarn ball on any drag, Stretch push animation only).
+     - **Frame Rate Cap (submenu)**: `Auto (Adaptive)` (up to 120 Hz with CPU headroom) / `60 FPS` / `30 FPS`.
+     - **Checkmark Toggles**:
        - **Auto-Pause in Fullscreen** (default on): Automatically hides the cat, restores the system cursor, and unhooks mouse events (0% CPU) during fullscreen / borderless-fullscreen games or videos.
        - **Playful Animations** (default on): Enables all zero-overhead easter-egg animations (loading spinner, triple-click/wake meow, pounce butt-wiggle, big stretch, head shake, paw grooming & tail chase, Ctrl+C note carry / Ctrl+V toss, taskbar edge perch, head-boop startle).
        - **Auto-Fade on Text Select** (default on): Gently fades the cat to ~49% opacity over I-beam text areas and ~23% while drag-selecting text (also hiding the yarn ball so your selection stays unobstructed).
-       - **Hide from Screen Capture** (default off): Uses Windows `WDA_EXCLUDEFROMCAPTURE` so the cat, yarn ball, and tray panel stay visible to your eyes but invisible in screenshots, OBS recordings, and screen sharing.
+       - **Hide from Screen Capture** (default off): Uses Windows `WDA_EXCLUDEFROMCAPTURE` so the cat, yarn ball, and tray menu stay visible to your eyes but invisible in screenshots, OBS recordings, and screen sharing.
        - **Launch at Startup** (default off): Registers a single per-user value at `HKCU\...\CurrentVersion\Run\CatCursor` (no extra files written).
-     - **Language / 语言**: `Auto` (default — follows Windows UI language: Simplified Chinese on Chinese Windows, English on all other systems) / `中文` / `EN`, switching instantaneously in place.
-     - **Bottom Buttons**: **Pause Cat / Resume Cat** and **Exit**.
+     - **Language / 语言 (submenu)**: `Auto (System)` (default — follows Windows UI language: Simplified Chinese on Chinese Windows, English on all other systems) / `简体中文` / `English`.
+     - **Bottom Actions**: **Pause Cat / Resume Cat** and **Exit**.
 3. Settings are stored portably in `preferences.txt` beside `CatCursor.exe` (with an automatic fallback in `HKCU\Software\CatCursor` for read-only folders).
 
 ### Interactions
