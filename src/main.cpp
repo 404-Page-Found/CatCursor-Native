@@ -2687,6 +2687,33 @@ int runSelfTest(HINSTANCE hInst) {
         if (sawPounceSit) funMask |= (1u << 3);
         else funAnimsOk = false;
 
+        // Verify waking fast from Sleep stays strictly grounded (zero mid-air float) AND planted in place
+        // while standing up (zero belly-slide!), then cleanly transitions to standing chase/pounce!
+        {
+            cat::CatController sw(500.0, 400.0, 0.78, false);
+            sw.setBounds(2560.0, 1440.0);
+            double swt = 4700.0;
+            for (int i = 0; i < 450; ++i) { swt += 16.0; sw.update(0.016, swt); } // fully asleep
+            auto swBase = sw.update(0.016, swt + 16.0);
+            swt += 16.0;
+            bool sleepWakeClean = true;
+            bool leftWake = false;
+            for (int i = 1; i <= 30; ++i) {
+                swt += 16.0;
+                double frac = std::min(1.0, static_cast<double>(i) / 8.0);
+                sw.pointerMove(500.0 + 320.0 * frac, 400.0, swt);
+                auto swo = sw.update(0.016, swt);
+                if (std::strcmp(swo.state, "wake") == 0) {
+                    if (swo.pose.root.y > 0.5) sleepWakeClean = false;
+                    if (std::hypot(swo.x - swBase.x, swo.y - swBase.y) > 0.5) sleepWakeClean = false;
+                } else {
+                    leftWake = true;
+                    if (std::strcmp(swo.state, "pounceWiggle") == 0 && swo.pose.root.y > 0.5) sleepWakeClean = false;
+                }
+            }
+            if (!sleepWakeClean || !leftWake) funAnimsOk = false;
+        }
+
         // bit 4 & bit 5: Issue #11 head-boop startle rules:
         // - Awake calm Idle & Sitting pokes trigger crisp micro-hop (<=16) + arched back + airplane ears + hiss gasp
         // - Sleeping cats NEVER hover/startle when brushed over; Running chases NEVER freeze/startle mid-sprint!

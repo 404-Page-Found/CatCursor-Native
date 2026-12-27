@@ -508,7 +508,13 @@ public:
             }
         } else if (pA_.name == ClipId::Wake) {
             bool fast = !pA_.full;
-            pA_.t += dt / (fast ? (0.26 / riseAt_) : meta.duration);
+            pA_.t += dt / (fast ? (0.16 / riseAt_) : meta.duration);
+            if (fast) {
+                // Smoothly turn gaze/body toward the cursor while standing up in place (zero belly-slide!)
+                double aimYaw = std::atan2(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z);
+                q_ = CatPose::wrap(q_ + CatPose::wrap(aimYaw - q_) * (1.0 - std::exp(-dt / 0.08)));
+                g_ = q_;
+            }
             if (pA_.full && (U > std::max(26.0, FA_) || (S > 260.0 && U > FA_ + 8.0))) wakeUp(true);
             if (fast ? (pA_.t >= riseAt_) : (pA_.t >= 1.0)) {
                 if (!fast && funAnims_ && !D && lV_ >= nextBigStretchMs_) {
@@ -516,7 +522,7 @@ public:
                     switchState(ClipId::BigStretch, 0.18);
                     XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
                 } else {
-                    switchState(ClipId::Idle, fast ? 0.18 : 0.05);
+                    switchState(ClipId::Idle, fast ? 0.14 : 0.05);
                     nA_ = ClipId::Idle; WA_ = 0.0; XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
                 }
             }
@@ -696,7 +702,7 @@ public:
         // for >= 0.30s; require BOTH world distance > 135 AND genuine 2D screen distance > 155*GA_ (so small vertical
         // upward nudges don't false-trigger via 2.67x Z foreshortening), and yield to petting/shaking gestures!
         if (funAnims_ && !kA_ && !headAiming && !pettingOrShaking && startleT_ <= 0.0 &&
-            (pA_.name == ClipId::Idle || pA_.name == ClipId::Wake) &&
+            pA_.name == ClipId::Idle &&
             !j_.active && !mA_.active && !Z_.active && runDur_ < 0.30 &&
             lV_ <= pounceArmedUntil_ && lV_ >= nextPounceMs_) {
             double farDist = std::hypot(N - t_.x, O - t_.z) - oA_;
@@ -704,16 +710,18 @@ public:
             if (farDist > 135.0 && scrFar > 155.0 * GA_) {
                 pounceArmedUntil_ = -1e9;
                 nextPounceMs_ = lV_ + 4500.0;
+                hq_ = 0.0;
                 w_.active = false;
                 nA_ = ClipId::Idle; WA_ = 0.0; runDur_ = 0.0;
                 switchState(ClipId::PounceWiggle, 0.08);
             }
         }
 
-        // Hold grounded position (~0.34s) while displaying the arched-back hiss pose (never hangs in mid-air!)
+        // Hold grounded position during Wake (stand up cleanly before walking/running, zero belly-slide!)
+        // and during startle arched-back hiss pose (never hangs in mid-air!)
         bool startleFreeze = (startleT_ > 0.42) || headAiming;
         if (pA_.name != ClipId::SpinFall && !isRestClip(pA_.name) && !isFunClip(pA_.name) &&
-            !(pA_.name == ClipId::Wake && pA_.full) && !startleFreeze) {
+            pA_.name != ClipId::Wake && !startleFreeze) {
             int sub = std::max(1, static_cast<int>(std::ceil(dt / 0.006)));
             double sdt = dt / sub;
             double vqSum = 0.0, mqSum = 0.0;
@@ -1496,9 +1504,8 @@ private:
         } else if (I == ClipId::Purr360 || isFunClip(I)) {
             toIdle(0.14);
         } else if (I == ClipId::LieDown || I == ClipId::Sleep) {
-            switchState(ClipId::Wake, I == ClipId::Sleep ? 0.05 : 0.12);
+            switchState(ClipId::Wake, I == ClipId::Sleep ? 0.05 : 0.12, fast ? 0.08 : 0.0);
             pA_.full = !fast;
-            if (fast && !kA_) hq_ = 1.0;
         } else if (I == ClipId::Wake && fast && pA_.full) {
             if (pA_.t > riseAt_) toIdle(0.16);
             else pA_.full = false;
