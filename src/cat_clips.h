@@ -67,7 +67,7 @@ public:
         return metas_[static_cast<size_t>(id)];
     }
 
-    CatPose eval(ClipId id, double t, double yaw = -45.0 * DEG) const {
+    CatPose eval(ClipId id, double t, double yaw = -45.0 * DEG, double spinDir = 1.0) const {
         switch (id) {
             case ClipId::Idle:     return evalIdle(t);
             case ClipId::Walk:     return evalWalk(t);
@@ -80,7 +80,7 @@ public:
             case ClipId::PawLeft:  return evalPawLeft(t, yaw);
             case ClipId::PawRight: return evalPawRight(t, yaw);
             case ClipId::PawBoth:  return evalPawBoth(t, yaw);
-            case ClipId::SpinFall: return evalSpinFall(t);
+            case ClipId::SpinFall: return evalSpinFall(t, spinDir);
             case ClipId::Purr360:  return evalPurr360(t);
             case ClipId::Stretch:      return evalStretchAt(t, 0.0);
             case ClipId::Meow:         return evalMeowClip(t);
@@ -395,7 +395,7 @@ private:
             {ClipId::Stretch,      "stretch",      2.8,  true,  0.0,         0.0,     0.0,      0.0},
             {ClipId::Meow,         "meow",         1.1,  false, 0.0,         0.0,     0.0,      0.0},
             {ClipId::Roll,         "roll",         0.64, true,  0.0,         0.0,     0.0,      0.0},
-            {ClipId::PounceWiggle, "pounceWiggle", 0.42, false, 0.0,         0.0,     0.0,      0.0},
+            {ClipId::PounceWiggle, "pounceWiggle", 0.68, false, 0.0,         0.0,     0.0,      0.0},
             {ClipId::BigStretch,   "bigStretch",   1.05, false, 0.0,         0.0,     0.0,      0.0},
             {ClipId::HeadShake,    "headShake",    0.45, false, 0.0,         0.0,     0.0,      0.0},
             {ClipId::GroomPaw,     "groomPaw",     2.1,  false, 0.0,         0.0,     0.0,      0.0},
@@ -574,13 +574,15 @@ private:
             CatPose V = idle0_;
             V.root.yaw = -26.0 * DEG; V.chest.y = 22.0; V.pelvis.y = 21.0;
             V.head.y = 42.0; V.head.yaw = -14.0 * DEG;
-            V.tail.side = 20.0 * DEG; V.tail.curlSide = 40.0 * DEG;
+            // Winding up toward -yaw swings the rump toward +X, so the tail naturally trails toward -X
+            V.tail.side = -16.0 * DEG; V.tail.curlSide = -34.0 * DEG;
             V.earL.pitch = 8.0 * DEG; V.earR.pitch = 8.0 * DEG;
 
             CatPose r = wideLegs(idle0_);
             r.chest.y = 26.0; r.pelvis.y = 24.0; r.head.y = 48.0; r.head.pitch = -2.0 * DEG;
             r.earL = {8.0 * DEG, 14.0 * DEG}; r.earR = {8.0 * DEG, 14.0 * DEG};
-            r.tail.lift = 30.0 * DEG; r.tail.curlUp = 10.0 * DEG; r.tail.side = -25.0 * DEG; r.tail.curlSide = -95.0 * DEG;
+            // Spinning toward +yaw sweeps the rump toward -X, so centrifugal inertia trails the tail toward +X (Issue #12)
+            r.tail.lift = 24.0 * DEG; r.tail.curlUp = 8.0 * DEG; r.tail.side = 26.0 * DEG; r.tail.curlSide = 82.0 * DEG;
             r.eyes.dizzy = 0.7;
 
             CatPose g = wideLegs(idle0_);
@@ -892,7 +894,7 @@ private:
         return 3.0 * TAU * mix(spinTable_[w], spinTable_[w + 1], C - w) / spinTable_[200];
     }
 
-    CatPose evalSpinFall(double q) const {
+    CatPose evalSpinFall(double q, double spinDir = 1.0) const {
         CatPose V = spinSeq_.eval(q);
         // lV: bake root.x/root.z into body & legs
         {
@@ -923,12 +925,17 @@ private:
         V.legFR.z += 2.0 * w * tsin(L - 0.5);
         V.legBR.y += 2.0 * w * tsin(L - 0.2);
         V.head.roll += 7.0 * DEG * w * tsin(L * 0.5);
-        V.tail.curlUp += 40.0 * DEG * bump(q, 0.745, 0.05);
+        V.tail.curlUp += 24.0 * DEG * bump(q, 0.745, 0.05);
         V.eyes.dizzy = ss(0.12, 0.2, q) * (1.0 - ss(0.885, 0.9, q));
         headShake(V, q, 0.885, 0.985, 3.0);
         V.eyes.phase = (q < 0.92) ? 3.0 * q * TAU : 0.0;
         V.fx.stars = ss(0.52, 0.6, q) * (1.0 - ss(0.85, 0.9, q));
         V.fx.phase = (q < 0.95) ? frac(q * 3.0) : 0.0;
+        // Mirror the entire spin, tail centrifugal trail, dizzy stumble, fall & eye swirl for clockwise circles (Issue #12)
+        if (spinDir < 0.0) {
+            V = mirrorPose(V);
+            V.eyes.phase = -V.eyes.phase;
+        }
         return V;
     }
 
@@ -949,31 +956,35 @@ private:
         return V;
     }
 
-    // 3) Pounce butt-wiggle crouch before a long dash (0.36s, unmistakable playful wiggle!)
+    // 3) Pounce butt-wiggle crouch before a long dash (0.68s, clear 3-beat crouch -> rhythmic wiggle -> launch!)
     CatPose evalPounceWiggle(double q) const {
         CatPose p = idle0_;
-        double env = win(q, 0.0, 1.0, 0.14);
-        double wig = std::sin(q * 3.0 * TAU) * env;
-        p.chest.y = mix(p.chest.y, 13.5, env);
-        p.chest.z = mix(p.chest.z, 16.0, env);
-        p.pelvis.y = mix(p.pelvis.y, 34.0, env);
-        p.pelvis.z = mix(p.pelvis.z, -19.0, env);
-        p.pelvis.x += wig * 6.6;
-        p.pelvis.roll += wig * 18.0 * DEG;
-        p.head.y = mix(p.head.y, 29.5, env);
-        p.head.z = mix(p.head.z, 25.5, env);
-        p.head.pitch = mix(p.head.pitch, -10.0 * DEG, env);
-        p.earL.pitch = p.earR.pitch = 18.0 * DEG * env;
-        p.earL.splay = p.earR.splay = 14.0 * DEG * env;
-        p.legFL = {11.5, 0.0, 22.0, 0.0};
-        p.legFR = {-11.5, 0.0, 22.0, 0.0};
-        p.legBL = {12.0 + wig * 1.8, std::max(0.0, wig) * 2.8, -19.5, 0.0};
-        p.legBR = {-12.0 + wig * 1.8, std::max(0.0, -wig) * 2.8, -19.5, 0.0};
-        p.tail.lift = mix(p.tail.lift, 52.0 * DEG, env);
-        p.tail.side = -wig * 38.0 * DEG;
-        p.tail.curlSide = -wig * 32.0 * DEG;
-        p.tail.curlUp = 26.0 * DEG;
-        p.eyes.open = mix(1.0, 1.18, env);
+        double crouch = ss(0.0, 0.16, q) * (1.0 - ss(0.90, 1.0, q));
+        double wigEnv = win(q, 0.12, 0.88, 0.10);
+        double wPhase = std::pow(clamp((q - 0.12) / 0.76, 0.0, 1.0), 1.15);
+        double wig = std::sin(wPhase * 3.5 * TAU) * wigEnv;
+        double springLoad = ss(0.82, 0.96, q) * (1.0 - ss(0.96, 1.0, q));
+        p.chest.y = mix(p.chest.y, 13.0, crouch) - 2.0 * springLoad;
+        p.chest.z = mix(p.chest.z, 16.5, crouch) - 2.5 * springLoad;
+        p.pelvis.y = mix(p.pelvis.y, 35.0, crouch) - 3.0 * springLoad;
+        p.pelvis.z = mix(p.pelvis.z, -19.5, crouch) - 2.0 * springLoad;
+        p.pelvis.x += wig * 7.2;
+        p.pelvis.roll += wig * 20.0 * DEG;
+        p.head.y = mix(p.head.y, 28.5, crouch);
+        p.head.z = mix(p.head.z, 26.0, crouch);
+        p.head.pitch = mix(p.head.pitch, -11.0 * DEG, crouch);
+        p.earL.pitch = p.earR.pitch = 20.0 * DEG * crouch;
+        p.earL.splay = p.earR.splay = 15.0 * DEG * crouch;
+        p.legFL = {11.5, 0.0, 22.5, 0.0};
+        p.legFR = {-11.5, 0.0, 22.5, 0.0};
+        p.legBL = {12.5 + wig * 2.0, std::max(0.0, wig) * 3.8, -19.5, 0.0};
+        p.legBR = {-12.5 + wig * 2.0, std::max(0.0, -wig) * 3.8, -19.5, 0.0};
+        p.tail.lift = mix(p.tail.lift, 54.0 * DEG, crouch);
+        p.tail.side = -wig * 42.0 * DEG;
+        p.tail.curlSide = -wig * 36.0 * DEG;
+        p.tail.curlUp = 28.0 * DEG;
+        p.root.squash = 1.0 - 0.08 * springLoad;
+        p.eyes.open = mix(1.0, 1.20, crouch);
         return p;
     }
 

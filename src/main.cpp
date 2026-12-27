@@ -16,6 +16,7 @@
 #include "cat_controller.h"
 #include "yarn.h"
 #include "laser.h"
+#include "tray_menu.h"
 
 #include <algorithm>
 #include <atomic>
@@ -41,6 +42,7 @@ constexpr UINT WM_APP_TRAY  = WM_APP + 1;
 constexpr UINT WM_APP_MOUSE = WM_APP + 2;
 constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
 constexpr UINT WM_APP_WAKE  = WM_APP + 4;
+constexpr UINT kMsgDpiChanged = 0x02E0; // WM_DPICHANGED
 
 constexpr UINT IDM_COAT_BLACK  = 1001;
 constexpr UINT IDM_COAT_ORANGE = 1002;
@@ -60,6 +62,7 @@ constexpr UINT IDM_AUTO_FS           = 1035;
 constexpr UINT IDM_AUTOSTART         = 1036;
 constexpr UINT IDM_HIDE_CAPTURE      = 1037;
 constexpr UINT IDM_FUN_ANIMS         = 1038;
+constexpr UINT IDM_TEXT_FADE         = 1039;
 constexpr UINT IDM_YARN_ALWAYS       = 1040;
 constexpr UINT IDM_YARN_HIDE_FILE    = 1041;
 constexpr UINT IDM_YARN_OFF          = 1042;
@@ -467,7 +470,8 @@ bool isWindowFullscreen(HWND fg) {
             wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
             wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
             wcscmp(cls, L"CatCursorMsgWnd") == 0 ||
-            wcscmp(cls, L"CatCursorSpriteWnd") == 0) {
+            wcscmp(cls, L"CatCursorSpriteWnd") == 0 ||
+            wcscmp(cls, L"CatCursorLiquidGlassMenu") == 0) {
             return false;
         }
     }
@@ -514,6 +518,16 @@ bool isSystemBusyCursor() {
     HCURSOR hWait = LoadCursorW(nullptr, IDC_WAIT);
     HCURSOR hApp  = LoadCursorW(nullptr, IDC_APPSTARTING);
     return (ci.hCursor == hWait || ci.hCursor == hApp);
+}
+
+// Fast O(1) check whether the OS cursor is currently the text-selection I-beam (IDC_IBEAM).
+// Works in both native and custom SetSystemCursor modes since OCR_IBEAM keeps its distinct shared handle!
+bool isSystemTextCursor() {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return false;
+    HCURSOR hBeam = LoadCursorW(nullptr, IDC_IBEAM);
+    return (hBeam != nullptr && ci.hCursor == hBeam);
 }
 
 // True when Windows is inside a modal window resize/move loop (zero cross-process messages!)
@@ -633,6 +647,7 @@ struct App {
     bool autoPauseFullscreen = true;
     bool hideFromCapture = false;
     bool funAnimations = true;
+    bool fadeOnTextSelect = true;
     bool userPaused = false;
     bool autoPaused = false;
     bool suspended = false;
@@ -650,6 +665,12 @@ struct App {
     int monHz = 60;
     double lastBusyPollMs = 0.0;
     double busySinceMs = 0.0;
+    double lastTextPollMs = 0.0;
+    double textHoverSinceMs = 0.0;
+    double textLeftSinceMs = 0.0;
+    bool textHoverActive = false;
+    double catAlpha = 255.0;
+    double catAlphaTarget = 255.0;
     bool prevCtrlCopyDown = false;
     bool prevCtrlPasteDown = false;
 
@@ -659,6 +680,8 @@ struct App {
     double dragDownMs = 0.0;
     bool dragOriginIsFileArea = false;
     bool dragOriginIsResizeBorder = false;
+    bool dragOriginIsText = false;
+    bool textSelecting = false;
     bool suppressYarnThisDrag = false;
     bool hasPrevPt = false;
     POINT prevPt{};
@@ -696,6 +719,7 @@ struct App {
     // Tray
     NOTIFYICONDATAW nid{};
     bool trayAdded = false;
+    cat::LiquidGlassMenu trayMenu;
 
     std::wstring prefsPath() const { return getExeDir() + L"\\preferences.txt"; }
 
@@ -755,6 +779,10 @@ struct App {
         if (f >> fa && (fa == 0 || fa == 1)) {
             funAnimations = (fa != 0);
         }
+        int tf = 1;
+        if (f >> tf && (tf == 0 || tf == 1)) {
+            fadeOnTextSelect = (tf != 0);
+        }
         return true;
     }
 
@@ -766,7 +794,8 @@ struct App {
           << (autoPauseFullscreen ? 1 : 0) << "\n"
           << static_cast<int>(yarnMode) << "\n"
           << (hideFromCapture ? 1 : 0) << "\n"
-          << (funAnimations ? 1 : 0) << "\n";
+          << (funAnimations ? 1 : 0) << "\n"
+          << (fadeOnTextSelect ? 1 : 0) << "\n";
         f.flush();
         return f.good();
     }
@@ -801,6 +830,7 @@ struct App {
         if (readDword(L"YarnMode", v) && v <= 2) { yarnMode = static_cast<YarnMode>(v); anyLoaded = true; }
         if (readDword(L"HideFromCapture", v) && v <= 1) { hideFromCapture = (v != 0); anyLoaded = true; }
         if (readDword(L"FunAnimations", v) && v <= 1) { funAnimations = (v != 0); anyLoaded = true; }
+        if (readDword(L"FadeOnTextSelect", v) && v <= 1) { fadeOnTextSelect = (v != 0); anyLoaded = true; }
         RegCloseKey(key);
         return anyLoaded;
     }
@@ -828,6 +858,7 @@ struct App {
         writeDword(L"YarnMode", static_cast<DWORD>(yarnMode));
         writeDword(L"HideFromCapture", hideFromCapture ? 1u : 0u);
         writeDword(L"FunAnimations", funAnimations ? 1u : 0u);
+        writeDword(L"FadeOnTextSelect", fadeOnTextSelect ? 1u : 0u);
         RegCloseKey(key);
         return ok;
     }
@@ -849,6 +880,7 @@ struct App {
     void applyCaptureVisibility() {
         catWin.setExcludeFromCapture(hideFromCapture);
         yarnWin.setExcludeFromCapture(hideFromCapture);
+        trayMenu.setExcludeFromCapture(hideFromCapture);
     }
 
     void syncYarnZOrder(bool wantYarnInFront, bool force = false) {
@@ -881,7 +913,7 @@ struct App {
         }
         if (!guardProc || WaitForSingleObject(guardProc, 0) == WAIT_OBJECT_0) return false;
         SetEvent(activeEvent);
-        return cat::LaserCursor::apply(hidden, cursorStyle, wandQx, wandQy, fullSync);
+        return cat::LaserCursor::apply(hidden, cursorStyle, wandQx, wandQy, fullSync, dpiScale);
     }
 
     bool isWandSettling() const {
@@ -987,59 +1019,156 @@ struct App {
         }
     }
 
-    void showTrayMenu() {
-        HMENU menu = CreatePopupMenu();
-        if (!menu) return;
-        auto addChoice = [&](UINT id, const wchar_t* label, bool checked) {
-            AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), id, label);
+    static cat::LiquidGlassMenu::CmdIds makeTrayCmdIds() {
+        return {
+            IDM_COAT_BLACK, IDM_COAT_ORANGE, IDM_COAT_CALICO, IDM_COAT_JIANZHOU,
+            IDM_SIZE_SMALL, IDM_SIZE_MEDIUM, IDM_SIZE_LARGE,
+            IDM_CUR_CATNIP, IDM_CUR_CATNIP_STATIC, IDM_CUR_LASER_DOT, IDM_CUR_NATIVE,
+            IDM_YARN_HIDE_FILE, IDM_YARN_ALWAYS, IDM_YARN_OFF,
+            IDM_FPS_AUTO, IDM_FPS_60, IDM_FPS_30,
+            IDM_AUTO_FS, IDM_FUN_ANIMS, IDM_TEXT_FADE, IDM_HIDE_CAPTURE, IDM_AUTOSTART,
+            IDM_TOGGLE, IDM_EXIT
         };
-        addChoice(IDM_COAT_BLACK,  L"黑猫", coat == cat::CatCoat::Black);
-        addChoice(IDM_COAT_ORANGE, L"橘猫", coat == cat::CatCoat::Orange);
-        addChoice(IDM_COAT_CALICO, L"三花猫", coat == cat::CatCoat::Calico);
-        addChoice(IDM_COAT_JIANZHOU, L"简州猫", coat == cat::CatCoat::Jianzhou);
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        addChoice(IDM_SIZE_SMALL,  L"小", sizeVal == 55);
-        addChoice(IDM_SIZE_MEDIUM, L"中", sizeVal == 78);
-        addChoice(IDM_SIZE_LARGE,  L"大", sizeVal == 116);
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        HMENU curMenu = CreatePopupMenu();
-        if (curMenu) {
-            AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::CatnipWand       ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_CATNIP,        L"绿色逗猫棒 (弹性弯曲)");
-            AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::CatnipWandStatic ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_CATNIP_STATIC, L"绿色逗猫棒 (静态省资源)");
-            AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::LaserDot         ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_LASER_DOT,     L"小红点激光笔");
-            AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::SystemNative     ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_NATIVE,        L"保留系统指针");
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(curMenu), L"指针样式");
-        }
-        HMENU yarnMenu = CreatePopupMenu();
-        if (yarnMenu) {
-            AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::HideOnFileDrag ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_HIDE_FILE, L"拖动文件时隐藏 (推荐)");
-            AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::Always         ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_ALWAYS,    L"始终显示");
-            AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::Disabled       ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_OFF,       L"关闭毛线球 (仅伸爪推动)");
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(yarnMenu), L"拖动毛线球");
-        }
-        HMENU fpsMenu = CreatePopupMenu();
-        if (fpsMenu) {
-            AppendMenuW(fpsMenu, MF_STRING | (fpsCap == 0  ? MF_CHECKED : MF_UNCHECKED), IDM_FPS_AUTO, L"自动高刷 (推荐)");
-            AppendMenuW(fpsMenu, MF_STRING | (fpsCap == 60 ? MF_CHECKED : MF_UNCHECKED), IDM_FPS_60,   L"60 FPS (低占用)");
-            AppendMenuW(fpsMenu, MF_STRING | (fpsCap == 30 ? MF_CHECKED : MF_UNCHECKED), IDM_FPS_30,   L"30 FPS (极省电)");
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fpsMenu), L"帧率上限");
-        }
-        AppendMenuW(menu, MF_STRING | (autoPauseFullscreen ? MF_CHECKED : MF_UNCHECKED), IDM_AUTO_FS, L"全屏/游戏自动静默");
-        AppendMenuW(menu, MF_STRING | (funAnimations ? MF_CHECKED : MF_UNCHECKED), IDM_FUN_ANIMS, L"趣味互动彩蛋");
-        AppendMenuW(menu, MF_STRING | (hideFromCapture ? MF_CHECKED : MF_UNCHECKED), IDM_HIDE_CAPTURE, L"截图/录屏时隐藏");
-        AppendMenuW(menu, MF_STRING | (isAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED), IDM_AUTOSTART, L"开机自启动");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, IDM_TOGGLE, userPaused ? L"恢复猫猫光标" : L"暂停并恢复系统指针");
-        AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
+    }
 
+    cat::LiquidGlassMenu::State getTrayMenuState() const {
+        cat::LiquidGlassMenu::State st;
+        st.coat = static_cast<int>(coat);
+        st.sizeVal = sizeVal;
+        st.cursorStyle = static_cast<int>(cursorStyle);
+        st.yarnMode = static_cast<int>(yarnMode);
+        st.fpsCap = fpsCap;
+        st.autoPauseFs = autoPauseFullscreen;
+        st.funAnims = funAnimations;
+        st.textFade = fadeOnTextSelect;
+        st.hideCapture = hideFromCapture;
+        st.autoStart = isAutoStartEnabled();
+        st.userPaused = userPaused;
+        st.autoPaused = autoPaused;
+        return st;
+    }
+
+    void handleCommand(UINT cmdId) {
+        bool redrawNow = false;
+        switch (cmdId) {
+            case IDM_COAT_BLACK:  coat = cat::CatCoat::Black;  savePrefs(); redrawNow = true; break;
+            case IDM_COAT_ORANGE: coat = cat::CatCoat::Orange; savePrefs(); redrawNow = true; break;
+            case IDM_COAT_CALICO: coat = cat::CatCoat::Calico; savePrefs(); redrawNow = true; break;
+            case IDM_COAT_JIANZHOU: coat = cat::CatCoat::Jianzhou; savePrefs(); redrawNow = true; break;
+            case IDM_SIZE_SMALL:  sizeVal = 55;  updateSpriteSizes(); savePrefs(); redrawNow = true; break;
+            case IDM_SIZE_MEDIUM: sizeVal = 78;  updateSpriteSizes(); savePrefs(); redrawNow = true; break;
+            case IDM_SIZE_LARGE:  sizeVal = 116; updateSpriteSizes(); savePrefs(); redrawNow = true; break;
+            case IDM_FPS_AUTO:    fpsCap = 0;    savePrefs(); break;
+            case IDM_FPS_60:      fpsCap = 60;   savePrefs(); break;
+            case IDM_FPS_30:      fpsCap = 30;   savePrefs(); break;
+            case IDM_CUR_CATNIP:
+                cursorStyle = cat::CursorStyle::CatnipWand;
+                wandQx = wandQy = 0;
+                wandInited = false;
+                savePrefs();
+                if (!suspended && drawn) applyCursor(dragging, true);
+                break;
+            case IDM_CUR_CATNIP_STATIC:
+                cursorStyle = cat::CursorStyle::CatnipWandStatic;
+                wandBx = wandBy = wandBvx = wandBvy = 0.0;
+                wandQx = wandQy = 0;
+                wandInited = false;
+                savePrefs();
+                if (!suspended && drawn) applyCursor(dragging, true);
+                break;
+            case IDM_CUR_LASER_DOT:
+                cursorStyle = cat::CursorStyle::LaserDot;
+                wandBx = wandBy = wandBvx = wandBvy = 0.0;
+                wandQx = wandQy = 0;
+                wandInited = false;
+                savePrefs();
+                if (!suspended && drawn) applyCursor(dragging, true);
+                break;
+            case IDM_CUR_NATIVE:
+                cursorStyle = cat::CursorStyle::SystemNative;
+                savePrefs();
+                restoreCursor();
+                break;
+            case IDM_YARN_ALWAYS:
+                yarnMode = YarnMode::Always;
+                savePrefs();
+                break;
+            case IDM_YARN_HIDE_FILE:
+                yarnMode = YarnMode::HideOnFileDrag;
+                savePrefs();
+                break;
+            case IDM_YARN_OFF:
+                yarnMode = YarnMode::Disabled;
+                cancelYarnImmediately();
+                savePrefs();
+                break;
+            case IDM_AUTO_FS:
+                autoPauseFullscreen = !autoPauseFullscreen;
+                savePrefs();
+                checkFullscreen();
+                break;
+            case IDM_FUN_ANIMS:
+                funAnimations = !funAnimations;
+                if (ctrl) ctrl->setFunAnimations(funAnimations);
+                savePrefs();
+                redrawNow = true;
+                break;
+            case IDM_TEXT_FADE:
+                fadeOnTextSelect = !fadeOnTextSelect;
+                if (!fadeOnTextSelect) {
+                    textHoverActive = false;
+                    textSelecting = false;
+                    catAlphaTarget = 255.0;
+                }
+                savePrefs();
+                redrawNow = true;
+                break;
+            case IDM_HIDE_CAPTURE:
+                hideFromCapture = !hideFromCapture;
+                applyCaptureVisibility();
+                savePrefs();
+                break;
+            case IDM_AUTOSTART:
+                if (!setAutoStart(!isAutoStartEnabled()))
+                    MessageBoxW(msgHwnd, L"设置开机自启动失败（注册表写入被拒绝）。", L"CatCursor", MB_OK | MB_ICONWARNING);
+                break;
+            case IDM_TOGGLE:      togglePause(); break;
+            case IDM_EXIT:        DestroyWindow(msgHwnd); break;
+        }
+        if (redrawNow && !suspended) {
+            double now = nowMs();
+            renderFrame(now);
+            armNextTimer(now);
+        }
+    }
+
+    void showTrayMenu() {
+        if (trayMenu.isOpen()) {
+            trayMenu.close();
+            return;
+        }
+        if (trayMenu.wasJustDismissedByTray()) {
+            return;
+        }
+        if (hasOrigin || dragging || yarnActive) {
+            hasOrigin = false;
+            cancelYarnImmediately();
+        }
         POINT pt{};
         GetCursorPos(&pt);
-        SetForegroundWindow(msgHwnd);
-        TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, msgHwnd, nullptr);
-        PostMessageW(msgHwnd, WM_NULL, 0, 0);
-        DestroyMenu(menu);
-        // Trim one-time menu UI pages so working set stays ultra-low (~3-5 MB)
-        SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        RECT menuWork{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            menuWork = mi.rcWork;
+        }
+        double menuDpi = getMonitorDpiScale(mon);
+        trayMenu.open(
+            hInst, pt, menuWork, menuDpi, makeTrayCmdIds(),
+            [this]() { return getTrayMenuState(); },
+            [this](UINT cmdId, bool /*closeAfter*/) { handleCommand(cmdId); },
+            hideFromCapture);
     }
 
     void updateSpriteSizes() {
@@ -1055,25 +1184,48 @@ struct App {
         sharedScratch.shrinkTo(physCat, physCat);
     }
 
-    void updateMonitorFor(POINT pt) {
+    bool updateMonitorFor(POINT pt, bool forceRefresh = false) {
         HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        if (mon == curMon && curMon != nullptr) return;
+        bool ptOutsideCached = (curMon != nullptr) &&
+                               (pt.x < monRect.left || pt.x >= monRect.right ||
+                                pt.y < monRect.top  || pt.y >= monRect.bottom);
+        if (!forceRefresh && !ptOutsideCached && mon == curMon && curMon != nullptr) return false;
+
         bool hadPrevMon = (curMon != nullptr);
         RECT oldRect = monRect;
         double oldDpi = dpiScale;
 
-        curMon = mon;
+        RECT newRect{}, newWork{};
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
         if (GetMonitorInfoW(mon, &mi)) {
-            monRect = mi.rcMonitor;
-            workRect = mi.rcWork;
+            newRect = mi.rcMonitor;
+            newWork = mi.rcWork;
         } else {
-            monRect = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-            workRect = monRect;
+            newRect = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+            newWork = newRect;
         }
-        dpiScale = getMonitorDpiScale(mon);
-        monHz = getMonitorRefreshHz(mon);
+        double newDpi = getMonitorDpiScale(mon);
+        int newHz = getMonitorRefreshHz(mon);
+
+        bool monChanged  = (!hadPrevMon || mon != curMon);
+        bool rectChanged = (newRect.left != monRect.left || newRect.top != monRect.top ||
+                            newRect.right != monRect.right || newRect.bottom != monRect.bottom);
+        bool workChanged = (newWork.left != workRect.left || newWork.top != workRect.top ||
+                            newWork.right != workRect.right || newWork.bottom != workRect.bottom);
+        bool dpiChanged  = (std::fabs(newDpi - dpiScale) > 1e-4);
+        bool hzChanged   = (newHz != monHz);
+
+        if (!monChanged && !rectChanged && !dpiChanged && !hzChanged) {
+            if (workChanged) workRect = newWork;
+            return false;
+        }
+
+        curMon = mon;
+        monRect = newRect;
+        workRect = newWork;
+        dpiScale = newDpi;
+        monHz = newHz;
         viewW = static_cast<double>(monRect.right - monRect.left) / dpiScale;
         viewH = static_cast<double>(monRect.bottom - monRect.top) / dpiScale;
         updateSpriteSizes();
@@ -1095,7 +1247,27 @@ struct App {
             }
             yarn.setBounds(0.0, viewW, 0.0, viewH, sizeVal / 100.0, false);
         }
+        if (dpiChanged && drawn && !suspended && !selfTest) {
+            applyCursor(dragging, true);
+        }
         wandInited = false;
+        return true;
+    }
+
+    // Re-query monitor resolution, work area & DPI (handles boot-time display/DPI init,
+    // resolution/scale changes, taskbar startup, and exiting fullscreen games).
+    void refreshDisplayMetrics(bool redrawIfChanged = true) {
+        if (selfTest || closing) return;
+        POINT pt{};
+        GetCursorPos(&pt);
+        bool changed = updateMonitorFor(pt, true);
+        if (changed && redrawIfChanged && !suspended) {
+            double now = nowMs();
+            hasPrevPt = false; // force re-feeding cursor in the updated monitor coordinate space
+            pollPointer(pt, now);
+            renderFrame(now);
+            armNextTimer(now);
+        }
     }
 
     void ensureController(double dipX, double dipY, double now) {
@@ -1168,6 +1340,21 @@ struct App {
         beginResizeTug();
     }
 
+    // Smoothly hide yarn & restore cursor when a drag enters text selection (keeps selected text & cursor readable!)
+    void switchYarnToTextSelect() {
+        if (dragging) {
+            dragging = false;
+            if (drawn) applyCursor(false, true);
+        }
+        if (yarnHeld && ctrl) ctrl->drop();
+        yarnHeld = false;
+        yarnActive = false;
+        yarnGrabbed = false;
+        yarnZState = 0;
+        yarnWin.hide(true);
+        textSelecting = true;
+    }
+
     void cancelYarnImmediately() {
         if (dragging) {
             dragging = false;
@@ -1189,6 +1376,8 @@ struct App {
         hasOrigin = false;
         dragOriginIsFileArea = false;
         dragOriginIsResizeBorder = false;
+        dragOriginIsText = false;
+        textSelecting = false;
         suppressYarnThisDrag = false;
         if (resizeDragging) {
             resizeDragging = false;
@@ -1216,6 +1405,10 @@ struct App {
         bool woke = false;
         while (mouseRing.pop(ev)) {
             if (suspended || closing) continue;
+            if (trayMenu.containsScreenPoint(ev.pt) &&
+                (ev.msg == WM_LBUTTONDOWN || ev.msg == WM_RBUTTONDOWN || ev.msg == WM_MBUTTONDOWN)) {
+                continue;
+            }
             woke = true;
             updateMonitorFor(ev.pt);
             double dipX = (ev.pt.x - monRect.left) / dpiScale;
@@ -1228,8 +1421,11 @@ struct App {
                     dragOrigin = ev.pt;
                     dragDownMs = now;
                     dragOriginIsResizeBorder = isWindowResizeBorderOrigin(ev.pt);
-                    dragOriginIsFileArea = (!dragOriginIsResizeBorder && yarnMode == YarnMode::HideOnFileDrag)
+                    dragOriginIsText = (!dragOriginIsResizeBorder && fadeOnTextSelect)
+                                           ? (isSystemTextCursor() || textHoverActive) : false;
+                    dragOriginIsFileArea = (!dragOriginIsResizeBorder && !dragOriginIsText && yarnMode == YarnMode::HideOnFileDrag)
                                                ? isFileDragOrigin(ev.pt) : false;
+                    textSelecting = false;
                     suppressYarnThisDrag = false;
                     ctrl->press(cat::PawSide::Left, dipX, dipY, now);
                     break;
@@ -1274,17 +1470,22 @@ struct App {
                     // Window resize/move started: hide yarn, keep directional cursor visible & brace paws onto border!
                     suppressYarnThisDrag = true;
                     switchYarnToResizeTug();
+                } else if (fadeOnTextSelect && isSystemTextCursor()) {
+                    // Drag started on margin/blank area and entered text selection: hide yarn, restore cursor & fade cat!
+                    suppressYarnThisDrag = true;
+                    switchYarnToTextSelect();
                 } else if (yarnMode == YarnMode::HideOnFileDrag && isActiveFileDrag()) {
                     // If an OS file drag starts slightly after yarn appeared, seamlessly switch to cursor-visible file push
                     suppressYarnThisDrag = true;
                     switchYarnToFilePush();
                 }
-            } else if (!fileDragging && !resizeDragging && !suppressYarnThisDrag) {
+            } else if (!fileDragging && !resizeDragging && !textSelecting && !suppressYarnThisDrag) {
                 long long dx = pt.x - dragOrigin.x;
                 long long dy = pt.y - dragOrigin.y;
                 long long distSq = dx * dx + dy * dy;
                 bool activeResize = dragOriginIsResizeBorder || isWindowMoveSizeActive();
-                bool activeDrag = (!activeResize && yarnMode == YarnMode::HideOnFileDrag) ? isActiveFileDrag() : false;
+                bool activeTextSel = (!activeResize && fadeOnTextSelect && dragOriginIsText);
+                bool activeDrag = (!activeResize && !activeTextSel && yarnMode == YarnMode::HideOnFileDrag) ? isActiveFileDrag() : false;
                 if (activeResize && distSq >= 4) {
                     // Grabbing a window border/titlebar: never show yarn, never hide resize arrows, play tug animation!
                     suppressYarnThisDrag = true;
@@ -1294,6 +1495,10 @@ struct App {
                     ensureController(dipX, dipY, now);
                     ctrl->pointerMove(dipX, dipY, now);
                     beginResizeTug();
+                } else if (activeTextSel && distSq >= 4) {
+                    // Drag-selecting text: keep cursor visible, suppress yarn ball, and fade the cat cleanly so text stays readable!
+                    textSelecting = true;
+                    suppressYarnThisDrag = true;
                 } else if (activeDrag) {
                     // Real OS file drag confirmed: hide yarn with zero flash & enter Stretch push pose
                     suppressYarnThisDrag = true;
@@ -1444,7 +1649,35 @@ struct App {
         rig.draw(ctx, p.pose, opts);
         ctx.restore();
 
-        catWin.present(physX, physY, 255);
+        // Low-frequency (80ms) OS I-beam text cursor check -> smooth hardware-alpha fade so cat never obscures text!
+        if (!selfTest && fadeOnTextSelect && (now - lastTextPollMs >= 80.0)) {
+            lastTextPollMs = now;
+            if (isSystemTextCursor()) {
+                textLeftSinceMs = 0.0;
+                if (textHoverSinceMs == 0.0) textHoverSinceMs = now;
+                if (now - textHoverSinceMs >= 160.0) textHoverActive = true;
+            } else {
+                textHoverSinceMs = 0.0;
+                if (textHoverActive) {
+                    if (textLeftSinceMs == 0.0) textLeftSinceMs = now;
+                    if (now - textLeftSinceMs >= 240.0) textHoverActive = false;
+                }
+            }
+        } else if (!fadeOnTextSelect) {
+            textHoverSinceMs = textLeftSinceMs = 0.0;
+            textHoverActive = false;
+            textSelecting = false;
+        }
+        catAlphaTarget = !fadeOnTextSelect ? 255.0
+                       : textSelecting     ? 58.0   // ~23% opacity during active text drag-selection
+                       : textHoverActive   ? 125.0  // ~49% gentle translucent while hovering/typing in text
+                                           : 255.0;
+        double alphaTau = textSelecting ? 0.045 : 0.085;
+        catAlpha += (catAlphaTarget - catAlpha) * (1.0 - std::exp(-dt / alphaTau));
+        if (std::fabs(catAlpha - catAlphaTarget) < 0.6) catAlpha = catAlphaTarget;
+        uint8_t presentAlpha = static_cast<uint8_t>(std::lround(std::clamp(catAlpha, 40.0, 255.0)));
+
+        catWin.present(physX, physY, presentAlpha);
 
         if (fileDragging && !filePushGrabbed) {
             filePushGrabbed = ctrl->grab(0.0, 0.0);
@@ -1495,7 +1728,9 @@ struct App {
 
                 bool wasVisible = yarnWin.visible();
                 double op = yarnHeld ? 1.0 : std::clamp((900.0 - (now - yarnReleasedMs)) / 500.0, 0.0, 1.0);
-                yarnWin.present(yPhysX, yPhysY, static_cast<uint8_t>(std::lround(op * 255.0)));
+                // Sync yarn ball opacity with catAlpha so the ball is never opaque while the cat fades over text!
+                uint8_t yarnAlpha = static_cast<uint8_t>(std::lround(std::clamp(op * catAlpha, 0.0, 255.0)));
+                yarnWin.present(yPhysX, yPhysY, yarnAlpha);
 
                 // 3D depth-sorted Z-order between cat and yarn ball (with +/-2.5 DIP hysteresis):
                 // Cat stays in front when pushing upward/sideways; yarn moves in front only when truly below/ahead of cat.
@@ -1507,7 +1742,7 @@ struct App {
         }
 
         // Periodically reaffirm topmost Z-order only if another topmost window actually covers us
-        if (now - lastTopmostMs > 2500.0) {
+        if (now - lastTopmostMs > 2500.0 && !trayMenu.isOpen()) {
             lastTopmostMs = now;
             if (yarnActive && yarnWin.visible()) {
                 LayeredSprite& frontWin = (yarnZState == 2) ? yarnWin : catWin;
@@ -1554,7 +1789,10 @@ struct App {
         resizeDragging = false;
         resizeTugGrabbed = false;
         hasOrigin = hasPrevPt = false;
-        dragOriginIsFileArea = dragOriginIsResizeBorder = suppressYarnThisDrag = false;
+        dragOriginIsFileArea = dragOriginIsResizeBorder = dragOriginIsText = textSelecting = suppressYarnThisDrag = false;
+        textHoverActive = false;
+        textHoverSinceMs = textLeftSinceMs = 0.0;
+        catAlpha = catAlphaTarget = 255.0;
         inLowPowerTier.store(false, std::memory_order_relaxed);
         wakeSignaled.store(false, std::memory_order_relaxed);
         yarnHeld = false;
@@ -1575,6 +1813,7 @@ struct App {
             installMouseHook();
             POINT pt{};
             GetCursorPos(&pt);
+            updateMonitorFor(pt, true);
             double now = nowMs();
             pollPointer(pt, now);
             renderFrame(now);
@@ -1595,6 +1834,9 @@ struct App {
 
     void checkFullscreen() {
         if (selfTest || closing) return;
+        // 500ms low-frequency safeguard: catch silent boot-time/driver resolution or DPI switches
+        // even if a display driver skips broadcasting WM_DISPLAYCHANGE / WM_DPICHANGED.
+        refreshDisplayMetrics(!suspended);
         bool fs = autoPauseFullscreen ? isFullscreenOrGameActive() : false;
         if (fs != autoPaused) {
             autoPaused = fs;
@@ -1604,7 +1846,8 @@ struct App {
 
     void armNextTimer(double now) {
         if (!waitTimer || suspended || closing) return;
-        int tier = (ctrl && !yarnActive && !isWandSettling() && (now - lastMoveMs > 350.0)) ? ctrl->motionTier() : 0;
+        bool alphaFading = (std::fabs(catAlpha - catAlphaTarget) > 1.5);
+        int tier = (ctrl && !yarnActive && !isWandSettling() && !alphaFading && (now - lastMoveMs > 350.0)) ? ctrl->motionTier() : 0;
         int monitorCap = std::clamp(monHz, 60, 120);
         // Keep CPU headroom on slower laptops/iGPUs so rendering never saturates a core
         int budgetHz = std::clamp(static_cast<int>(420.0 / std::max(avgRenderMs, 1.0)), 30, monitorCap);
@@ -1718,15 +1961,29 @@ DWORD WINAPI guardWatcherProc(LPVOID param) {
 LRESULT CALLBACK spriteWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCHITTEST) return HTTRANSPARENT;
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (g_app && (msg == WM_DISPLAYCHANGE || msg == kMsgDpiChanged)) {
+        g_app->refreshDisplayMetrics(true);
+        return 0;
+    }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_app && msg == g_app->taskbarCreatedMsg && msg != 0) {
         g_app->addTrayIcon();
+        g_app->refreshDisplayMetrics(true);
         return 0;
     }
     switch (msg) {
+        case WM_DISPLAYCHANGE:
+        case kMsgDpiChanged:
+            if (g_app) g_app->refreshDisplayMetrics(true);
+            return 0;
+        case WM_SETTINGCHANGE:
+            if (g_app && (wp == SPI_SETWORKAREA || wp == 0)) {
+                g_app->refreshDisplayMetrics(true);
+            }
+            return 0;
         case WM_APP_TRAY:
             if (g_app) {
                 if (lp == WM_LBUTTONDBLCLK) g_app->togglePause();
@@ -1771,87 +2028,7 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_COMMAND:
             if (g_app) {
-                bool redrawNow = false;
-                switch (LOWORD(wp)) {
-                    case IDM_COAT_BLACK:  g_app->coat = cat::CatCoat::Black;  g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_COAT_ORANGE: g_app->coat = cat::CatCoat::Orange; g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_COAT_CALICO: g_app->coat = cat::CatCoat::Calico; g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_COAT_JIANZHOU: g_app->coat = cat::CatCoat::Jianzhou; g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_SIZE_SMALL:  g_app->sizeVal = 55;  g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_SIZE_MEDIUM: g_app->sizeVal = 78;  g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_SIZE_LARGE:  g_app->sizeVal = 116; g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_FPS_AUTO:    g_app->fpsCap = 0;    g_app->savePrefs(); break;
-                    case IDM_FPS_60:      g_app->fpsCap = 60;   g_app->savePrefs(); break;
-                    case IDM_FPS_30:      g_app->fpsCap = 30;   g_app->savePrefs(); break;
-                    case IDM_CUR_CATNIP:
-                        g_app->cursorStyle = cat::CursorStyle::CatnipWand;
-                        g_app->wandQx = g_app->wandQy = 0;
-                        g_app->wandInited = false;
-                        g_app->savePrefs();
-                        if (!g_app->suspended && g_app->drawn) g_app->applyCursor(g_app->dragging, true);
-                        break;
-                    case IDM_CUR_CATNIP_STATIC:
-                        g_app->cursorStyle = cat::CursorStyle::CatnipWandStatic;
-                        g_app->wandBx = g_app->wandBy = g_app->wandBvx = g_app->wandBvy = 0.0;
-                        g_app->wandQx = g_app->wandQy = 0;
-                        g_app->wandInited = false;
-                        g_app->savePrefs();
-                        if (!g_app->suspended && g_app->drawn) g_app->applyCursor(g_app->dragging, true);
-                        break;
-                    case IDM_CUR_LASER_DOT:
-                        g_app->cursorStyle = cat::CursorStyle::LaserDot;
-                        g_app->wandBx = g_app->wandBy = g_app->wandBvx = g_app->wandBvy = 0.0;
-                        g_app->wandQx = g_app->wandQy = 0;
-                        g_app->wandInited = false;
-                        g_app->savePrefs();
-                        if (!g_app->suspended && g_app->drawn) g_app->applyCursor(g_app->dragging, true);
-                        break;
-                    case IDM_CUR_NATIVE:
-                        g_app->cursorStyle = cat::CursorStyle::SystemNative;
-                        g_app->savePrefs();
-                        g_app->restoreCursor();
-                        break;
-                    case IDM_YARN_ALWAYS:
-                        g_app->yarnMode = YarnMode::Always;
-                        g_app->savePrefs();
-                        break;
-                    case IDM_YARN_HIDE_FILE:
-                        g_app->yarnMode = YarnMode::HideOnFileDrag;
-                        g_app->savePrefs();
-                        break;
-                    case IDM_YARN_OFF:
-                        g_app->yarnMode = YarnMode::Disabled;
-                        g_app->cancelYarnImmediately();
-                        g_app->savePrefs();
-                        break;
-                    case IDM_AUTO_FS:
-                        g_app->autoPauseFullscreen = !g_app->autoPauseFullscreen;
-                        g_app->savePrefs();
-                        g_app->checkFullscreen();
-                        break;
-                    case IDM_FUN_ANIMS:
-                        g_app->funAnimations = !g_app->funAnimations;
-                        if (g_app->ctrl) g_app->ctrl->setFunAnimations(g_app->funAnimations);
-                        g_app->savePrefs();
-                        redrawNow = true;
-                        break;
-                    case IDM_HIDE_CAPTURE:
-                        g_app->hideFromCapture = !g_app->hideFromCapture;
-                        g_app->applyCaptureVisibility();
-                        g_app->savePrefs();
-                        break;
-                    case IDM_AUTOSTART:
-                        if (!setAutoStart(!isAutoStartEnabled()))
-                            MessageBoxW(hwnd, L"设置开机自启动失败（注册表写入被拒绝）。", L"CatCursor", MB_OK | MB_ICONWARNING);
-                        break;
-                    case IDM_TOGGLE:      g_app->togglePause(); break;
-                    case IDM_EXIT:        DestroyWindow(hwnd); break;
-                }
-                if (redrawNow && !g_app->suspended) {
-                    double now = nowMs();
-                    g_app->renderFrame(now);
-                    g_app->armNextTimer(now);
-                }
+                g_app->handleCommand(LOWORD(wp));
             }
             return 0;
         case WM_QUERYENDSESSION:
@@ -1936,10 +2113,19 @@ int runRenderSamples(const std::wstring& outDir) {
         {L"24_head_shake.png",     cat::CatCoat::Jianzhou, cat::ClipId::HeadShake,    0.35, -35 * cat::DEG, false},
         {L"25_groom_paw.png",      cat::CatCoat::Jianzhou, cat::ClipId::GroomPaw,     0.45, -30 * cat::DEG, false},
         {L"26_tail_chase.png",     cat::CatCoat::Orange,   cat::ClipId::TailChase,    0.40, -45 * cat::DEG, false},
+        {L"28_calico_sleep_a.png",   cat::CatCoat::Calico,   cat::ClipId::Sleep,      0.05, -62 * cat::DEG, false},
+        {L"29_calico_sleep_b.png",   cat::CatCoat::Calico,   cat::ClipId::Sleep,      0.55, -32 * cat::DEG, false},
+        {L"30_calico_sleep_c.png",   cat::CatCoat::Calico,   cat::ClipId::Sleep,      0.80, -75 * cat::DEG, false},
+        {L"31_jianzhou_sleep_a.png", cat::CatCoat::Jianzhou, cat::ClipId::Sleep,      0.10, -52 * cat::DEG, false},
+        {L"32_jianzhou_sleep_b.png", cat::CatCoat::Jianzhou, cat::ClipId::Sleep,      0.55, -72 * cat::DEG, false},
+        {L"33_jianzhou_walk_side.png", cat::CatCoat::Jianzhou, cat::ClipId::Walk,     0.25, -85 * cat::DEG, false},
+        {L"34_spin_ccw_mid.png",       cat::CatCoat::Calico,   cat::ClipId::SpinFall, 0.22, -45 * cat::DEG, false},
+        {L"35_spin_cw_mid.png",        cat::CatCoat::Calico,   cat::ClipId::SpinFall, 0.22,  45 * cat::DEG, false},
     };
 
     for (const auto& s : samples) {
-        cat::CatPose pose = clips.eval(s.clip, s.t, s.yaw);
+        double sDir = (wcscmp(s.filename, L"35_spin_cw_mid.png") == 0) ? -1.0 : 1.0;
+        cat::CatPose pose = clips.eval(s.clip, s.t, s.yaw, sDir);
         pose.root.yaw += s.yaw;
         canvas.resetState();
         canvas.clear();
@@ -2063,6 +2249,37 @@ int runRenderCursors(const std::wstring& outPath) {
         savePremulBgraAsPng(getExeDir() + L"\\build\\cursors_extra.png", ex.pixels(), CELL * COLS, CELL * ROWS, false);
     }
     return savePremulBgraAsPng(outPath, c.pixels(), W, H, false) ? 0 : 1;
+}
+
+int runRenderMenu(const std::wstring& outDir) {
+    CreateDirectoryW(outDir.c_str(), nullptr);
+    cat::LiquidGlassMenu menu;
+    cat::LiquidGlassMenu::State st;
+    st.coat = 2;        // Calico
+    st.sizeVal = 78;    // Medium
+    st.cursorStyle = 0; // CatnipWand
+    st.yarnMode = 1;    // HideOnFileDrag
+    st.fpsCap = 0;      // Auto
+    st.autoPauseFs = true;
+    st.funAnims = true;
+    st.textFade = true;
+    st.hideCapture = false;
+    st.autoStart = true;
+
+    std::vector<uint32_t> px;
+    int w = 0, h = 0;
+    bool ok = true;
+    if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, true, px, w, h) ||
+        !savePremulBgraAsPng(outDir + L"\\menu_dark.png", px.data(), w, h, false)) {
+        ok = false;
+    }
+    st.coat = 3; // Jianzhou on Light preview for variety
+    st.sizeVal = 116;
+    if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, false, px, w, h) ||
+        !savePremulBgraAsPng(outDir + L"\\menu_light.png", px.data(), w, h, false)) {
+        ok = false;
+    }
+    return ok ? 0 : 1;
 }
 
 int runSelfTest(HINSTANCE hInst) {
@@ -2308,6 +2525,7 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->autoPauseFullscreen = false;
         wApp->yarnMode = YarnMode::HideOnFileDrag;
         wApp->hideFromCapture = true;
+        wApp->fadeOnTextSelect = false;
 
         std::wstring tmpPref = getExeDir() + L"\\build\\selftest_prefs.txt";
         CreateDirectoryW((getExeDir() + L"\\build").c_str(), nullptr);
@@ -2316,7 +2534,8 @@ int runSelfTest(HINSTANCE hInst) {
         if (!rFile->loadPrefsFromFile(tmpPref) ||
             rFile->coat != wApp->coat || rFile->sizeVal != wApp->sizeVal || rFile->fpsCap != wApp->fpsCap ||
             rFile->cursorStyle != wApp->cursorStyle || rFile->autoPauseFullscreen != wApp->autoPauseFullscreen ||
-            rFile->yarnMode != wApp->yarnMode || rFile->hideFromCapture != wApp->hideFromCapture) {
+            rFile->yarnMode != wApp->yarnMode || rFile->hideFromCapture != wApp->hideFromCapture ||
+            rFile->fadeOnTextSelect != wApp->fadeOnTextSelect) {
             prefsOk = false;
         }
         DeleteFileW(tmpPref.c_str());
@@ -2326,28 +2545,55 @@ int runSelfTest(HINSTANCE hInst) {
         if (!rReg->loadPrefsFromRegistry(kTestReg) ||
             rReg->coat != wApp->coat || rReg->sizeVal != wApp->sizeVal || rReg->fpsCap != wApp->fpsCap ||
             rReg->cursorStyle != wApp->cursorStyle || rReg->autoPauseFullscreen != wApp->autoPauseFullscreen ||
-            rReg->yarnMode != wApp->yarnMode || rReg->hideFromCapture != wApp->hideFromCapture) {
+            rReg->yarnMode != wApp->yarnMode || rReg->hideFromCapture != wApp->hideFromCapture ||
+            rReg->fadeOnTextSelect != wApp->fadeOnTextSelect) {
             prefsOk = false;
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
     }
 
-    // Verify responsive dizzy triggers (both fast circle swirl & relaxed back-and-forth flick) + resize tug (Issue #8)
+    // Verify responsive dizzy triggers (both CW & CCW circle swirls with matching spin direction & tail trail,
+    // plus relaxed back-and-forth flick) + resize tug (Issue #8, #12)
     bool dizzyOk = true;
     {
-        // 1) Fast circular swirl (~2.2 tight circles in 650ms) must trigger SpinFall
-        cat::CatController cc(500.0, 400.0, 0.78, false);
-        cc.setBounds(2560.0, 1440.0);
+        // 1a) Fast CLOCKWISE circular swirl (ang increasing in screen coords) -> SpinFall rotating CW (yaw decreases, tail trails -X)
+        cat::CatController ccCw(500.0, 400.0, 0.78, false);
+        ccCw.setBounds(2560.0, 1440.0);
         double ct = 2000.0;
-        bool gotSpinCircle = false;
+        bool gotSpinCw = false;
         for (int i = 0; i < 42; ++i) {
             ct += 16.0;
-            double ang = i * 0.36;
-            cc.pointerMove(500.0 + std::cos(ang) * 75.0, 400.0 + std::sin(ang) * 75.0, ct);
-            auto out = cc.update(0.016, ct);
-            if (std::strcmp(out.state, "spinFall") == 0) { gotSpinCircle = true; break; }
+            double ang = i * 0.36; // screen CW: (cos, sin) goes right -> down -> left -> up
+            ccCw.pointerMove(500.0 + std::cos(ang) * 75.0, 400.0 + std::sin(ang) * 75.0, ct);
+            auto out = ccCw.update(0.016, ct);
+            if (std::strcmp(out.state, "spinFall") == 0) { gotSpinCw = true; break; }
         }
-        if (!gotSpinCircle) dizzyOk = false;
+        // Advance past the 0.05 wind-up into mid-spin (t ~ 0.11 -> 0.19) to verify CW yaw decrease & -X tail trail
+        for (int i = 0; i < 24; ++i) { ct += 16.0; ccCw.update(0.016, ct); }
+        double yawCwA = ccCw.update(0.016, ct + 16.0).pose.root.yaw;
+        ct += 16.0;
+        for (int i = 0; i < 18; ++i) { ct += 16.0; ccCw.update(0.016, ct); }
+        auto cwMid = ccCw.update(0.016, ct + 16.0);
+        if (!gotSpinCw || !(cwMid.pose.root.yaw < yawCwA - 1.5) || !(cwMid.pose.tail.curlSide < -30.0 * cat::DEG)) dizzyOk = false;
+
+        // 1b) Fast COUNTER-CLOCKWISE circular swirl (ang decreasing in screen coords) -> SpinFall rotating CCW (yaw increases, tail trails +X)
+        cat::CatController ccCcw(500.0, 400.0, 0.78, false);
+        ccCcw.setBounds(2560.0, 1440.0);
+        double ct2 = 2000.0;
+        bool gotSpinCcw = false;
+        for (int i = 0; i < 42; ++i) {
+            ct2 += 16.0;
+            double ang = -i * 0.36; // screen CCW: right -> up -> left -> down
+            ccCcw.pointerMove(500.0 + std::cos(ang) * 75.0, 400.0 + std::sin(ang) * 75.0, ct2);
+            auto out = ccCcw.update(0.016, ct2);
+            if (std::strcmp(out.state, "spinFall") == 0) { gotSpinCcw = true; break; }
+        }
+        for (int i = 0; i < 24; ++i) { ct2 += 16.0; ccCcw.update(0.016, ct2); }
+        double yawCcwA = ccCcw.update(0.016, ct2 + 16.0).pose.root.yaw;
+        ct2 += 16.0;
+        for (int i = 0; i < 18; ++i) { ct2 += 16.0; ccCcw.update(0.016, ct2); }
+        auto ccwMid = ccCcw.update(0.016, ct2 + 16.0);
+        if (!gotSpinCcw || !(ccwMid.pose.root.yaw > yawCcwA + 1.5) || !(ccwMid.pose.tail.curlSide > 30.0 * cat::DEG)) dizzyOk = false;
 
         // 2) Fast slightly-curved back-and-forth shake (3.5 cycles in 600ms) must trigger SpinFall
         cat::CatController sc2(500.0, 400.0, 0.78, false);
@@ -2400,7 +2646,7 @@ int runSelfTest(HINSTANCE hInst) {
         if (sawMeowFx) funMask |= (1u << 1);
         else funAnimsOk = false;
 
-        // bit 2: Realistic continuous 125Hz mouse flick after calm Idle stillness -> PounceWiggle!
+        // bit 2: Realistic continuous 125Hz mouse flick after calm Idle stillness -> PounceWiggle (0.68s readable duration)!
         cat::CatController pc(400.0, 400.0, 0.78, false);
         pc.setBounds(2560.0, 1440.0);
         double pt2 = 4000.0;
@@ -2411,6 +2657,17 @@ int runSelfTest(HINSTANCE hInst) {
             pc.pointerMove(400.0 + i * 22.0, 400.0, pt2);
             auto pwOut = pc.update(0.008, pt2);
             if (std::strcmp(pwOut.state, "pounceWiggle") == 0) { sawPounceIdle = true; break; }
+        }
+        // Verify PounceWiggle stays readable (>0.50s) rather than feeling like a brief stutter (Issue #11)
+        if (sawPounceIdle) {
+            double holdMs = 0.0;
+            for (int i = 0; i < 60; ++i) {
+                pt2 += 16.0;
+                auto ho = pc.update(0.016, pt2);
+                if (std::strcmp(ho.state, "pounceWiggle") == 0) holdMs += 16.0;
+                else break;
+            }
+            if (holdMs < 500.0) sawPounceIdle = false;
         }
         if (sawPounceIdle) funMask |= (1u << 2);
         else funAnimsOk = false;
@@ -2430,8 +2687,10 @@ int runSelfTest(HINSTANCE hInst) {
         if (sawPounceSit) funMask |= (1u << 3);
         else funAnimsOk = false;
 
-        // bit 4 & bit 5: Realistic continuous 125Hz head-boop (Idle slow/medium poke, Sitting poke, Sleeping poke) + no false trigger when still!
-        auto testHeadBoop = [](int settleFrames, int pokeSteps) {
+        // bit 4 & bit 5: Issue #11 head-boop startle rules:
+        // - Awake calm Idle & Sitting pokes trigger crisp micro-hop (<=16) + arched back + airplane ears + hiss gasp
+        // - Sleeping cats NEVER hover/startle when brushed over; Running chases NEVER freeze/startle mid-sprint!
+        auto runHeadBoop = [](int settleFrames, int pokeSteps, bool expectStartle) {
             cat::CatController hc(500.0, 400.0, 0.78, false);
             hc.setBounds(2560.0, 1440.0);
             double ht = 5000.0;
@@ -2439,7 +2698,6 @@ int runSelfTest(HINSTANCE hInst) {
             for (int i = 0; i < settleFrames; ++i) {
                 ht += 16.0;
                 hBase = hc.update(0.016, ht);
-                // Must NEVER false-trigger startle while cursor is stationary!
                 if (hBase.pose.root.y > 8.0) return false;
             }
             double yawH = hBase.pose.root.yaw;
@@ -2450,21 +2708,84 @@ int runSelfTest(HINSTANCE hInst) {
             double wzH = -hx * std::sin(yawH) + hz * std::cos(yawH);
             double headTargetX = hBase.x + wxH * 0.78;
             double headTargetY = hBase.y + (wzH * cat::CatRig::SE - hy * cat::CatRig::CE) * 0.78;
-            bool sawStartleHop = false;
-            for (int i = 1; i <= pokeSteps + 24; ++i) {
+            double maxHop = 0.0;
+            bool sawStartle = false;
+            for (int i = 1; i <= pokeSteps + 36; ++i) {
                 ht += 8.0;
                 double frac = std::min(1.0, static_cast<double>(i) / pokeSteps);
                 double px = 500.0 + (headTargetX - 500.0) * frac;
                 double py = 400.0 + (headTargetY - 400.0) * frac;
                 hc.pointerMove(px, py, ht);
                 auto ho = hc.update(0.008, ht);
-                if (std::strcmp(ho.state, "pounceWiggle") == 0) return false; // head poke must NOT get hijacked by pounceWiggle!
-                if (ho.pose.root.y > 14.0 && ho.pose.earL.splay > 20.0 * cat::DEG) { sawStartleHop = true; break; }
+                if (expectStartle && std::strcmp(ho.state, "pounceWiggle") == 0) return false;
+                maxHop = std::max(maxHop, ho.pose.root.y);
+                if (ho.pose.earL.splay > 24.0 * cat::DEG && ho.pose.mouth.open > 0.20) sawStartle = true;
             }
-            return sawStartleHop;
+            if (expectStartle) return sawStartle && maxHop >= 8.0 && maxHop <= 16.5;
+            return !sawStartle;
         };
-        if (testHeadBoop(20, 26) && testHeadBoop(260, 18)) funMask |= (1u << 4); else funAnimsOk = false; // Idle (~210ms casual poke) + Sleeping poke
-        if (testHeadBoop(80, 24)) funMask |= (1u << 5); else funAnimsOk = false; // Sitting casual poke without pounce hijack
+        // Running chase sweep across the cat's head must NEVER trigger startle
+        auto testNoRunStartle = []() {
+            cat::CatController rc(300.0, 400.0, 0.78, false);
+            rc.setBounds(2560.0, 1440.0);
+            double rt = 5500.0;
+            rc.update(0.016, rt);
+            // Sprint right so cat enters full Run gait
+            for (int i = 1; i <= 45; ++i) {
+                rt += 16.0;
+                rc.pointerMove(300.0 + i * 24.0, 400.0, rt);
+                rc.update(0.016, rt);
+            }
+            // Sweep cursor straight back across the sprinting cat's head
+            for (int i = 1; i <= 30; ++i) {
+                rt += 8.0;
+                rc.pointerMove(1380.0 - i * 26.0, 380.0, rt);
+                auto ro = rc.update(0.008, rt);
+                if (ro.pose.earL.splay > 24.0 * cat::DEG && ro.pose.mouth.open > 0.20) return false;
+            }
+            return true;
+        };
+        // Verify gentle back-and-forth petting directly across the cat's head triggers Purr360 (hearts) with ZERO startle!
+        auto testGentlePetPurrNoStartle = []() {
+            cat::CatController gp(500.0, 400.0, 0.78, false);
+            gp.setBounds(2560.0, 1440.0);
+            double gt = 5800.0;
+            cat::CatController::FrameOut base{};
+            for (int i = 0; i < 20; ++i) { gt += 16.0; base = gp.update(0.016, gt); }
+            double yawH = base.pose.root.yaw;
+            double hx = base.pose.chest.x + (base.pose.head.x - base.pose.chest.x) * 0.85;
+            double hy = base.pose.chest.y + (base.pose.head.y - base.pose.chest.y) * 0.85 + base.pose.root.y;
+            double hz = base.pose.chest.z + (base.pose.head.z - base.pose.chest.z) * 0.85;
+            double cx = base.x + (hx * std::cos(yawH) + hz * std::sin(yawH)) * 0.78;
+            double cy = base.y + ((-hx * std::sin(yawH) + hz * std::cos(yawH)) * cat::CatRig::SE - hy * cat::CatRig::CE) * 0.78;
+            // Smoothly glide cursor onto the cat's head first (~120 DIP/s), then pet gently back & forth (~340 DIP/s peak)
+            for (int i = 1; i <= 25; ++i) {
+                gt += 16.0;
+                double f = static_cast<double>(i) / 25.0;
+                gp.pointerMove(500.0 + (cx - 500.0) * f, 400.0 + (cy - 400.0) * f, gt);
+                auto go = gp.update(0.016, gt);
+                if (go.pose.mouth.open > 0.25 && go.pose.earL.splay > 28.0 * cat::DEG) return false;
+            }
+            bool sawPurr = false;
+            for (int i = 1; i <= 95; ++i) {
+                gt += 16.0;
+                double phase = i * 0.19; // ~0.26s half-cycle, +/-30 DIP = ~355 DIP/s peak gentle petting!
+                gp.pointerMove(cx + std::sin(phase) * 30.0, cy, gt);
+                auto go = gp.update(0.016, gt);
+                if (go.pose.mouth.open > 0.25 && go.pose.earL.splay > 28.0 * cat::DEG) return false;
+                if (std::strcmp(go.state, "purr360") == 0) sawPurr = true;
+            }
+            return sawPurr;
+        };
+        // Brisk direct poke (10 steps @ 8ms = 80ms, ~560 DIP/s) startles in Idle & Sit;
+        // gentle head petting (~355 DIP/s peak) triggers Purr360 with 0 startle; Sleep & Run never startle!
+        if (runHeadBoop(20, 10, true) && testGentlePetPurrNoStartle() && runHeadBoop(400, 10, false) && testNoRunStartle()) {
+            funMask |= (1u << 4);
+        } else {
+            funAnimsOk = false;
+        }
+        if (runHeadBoop(80, 10, true)) funMask |= (1u << 5);
+        else funAnimsOk = false;
 
         // bit 6: Clipboard copy (holds mini note + hop) & Ctrl+V paste (double-paw forward toss) + taskbar perch + 5 clips
         cat::CatController cp(500.0, 400.0, 0.78, false);
@@ -2492,6 +2813,124 @@ int runSelfTest(HINSTANCE hInst) {
         if (clipOk) funMask |= (1u << 6); else funAnimsOk = false;
     }
 
+    // Verify boot-time / same-HMONITOR resolution & DPI transition self-healing:
+    // Simulate booting at 1024x768 @ 1.0 DPI on the same HMONITOR handle, then moving pointer into the real display.
+    bool displayChangeOk = true;
+    {
+        RECT realMon = app.monRect;
+        double realDpi = app.dpiScale;
+        int realSpriteW = app.catWin.width();
+
+        // Corrupt cached metrics on the SAME curMon handle (exact repro of early auto-start before display/DPI init)
+        app.monRect = {realMon.left, realMon.top, realMon.left + 1024, realMon.top + 768};
+        app.workRect = app.monRect;
+        app.dpiScale = 1.0;
+        app.viewW = 1024.0;
+        app.viewH = 768.0;
+        app.updateSpriteSizes();
+        if (app.ctrl) app.ctrl->setBounds(app.viewW, app.viewH);
+
+        // Move cursor beyond the stale 1024x768 box (or force refresh if display itself is <= 1024x768)
+        POINT farPt{
+            realMon.left + std::min<LONG>((realMon.right - realMon.left) - 80, 1600),
+            realMon.top  + std::min<LONG>((realMon.bottom - realMon.top) - 80, 900)
+        };
+        app.hasPrevPt = false;
+        t += 16.0;
+        app.pollPointer(farPt, t);
+        if (realMon.right - realMon.left <= 1024 || realMon.bottom - realMon.top <= 768) {
+            app.updateMonitorFor(farPt, true);
+            app.pollPointer(farPt, t);
+        }
+        if (app.monRect.right != realMon.right || app.monRect.bottom != realMon.bottom ||
+            std::fabs(app.dpiScale - realDpi) > 1e-4 || app.catWin.width() != realSpriteW) {
+            displayChangeOk = false;
+        }
+        // Step frames so the cat smoothly runs to farPt without getting clamped inside 1024x768
+        for (int i = 0; i < 60; ++i) {
+            t += 16.0;
+            app.renderFrame(t);
+        }
+        auto endOut = app.ctrl->update(0.016, t + 16.0);
+        double catPhysX = app.monRect.left + endOut.x * app.dpiScale;
+        double catPhysY = app.monRect.top  + endOut.y * app.dpiScale;
+        if (std::hypot(catPhysX - farPt.x, catPhysY - farPt.y) > 220.0 * app.dpiScale) {
+            displayChangeOk = false;
+        }
+        if (cat::LaserCursor::cursorSizeForDpi(1.5) < 40) {
+            displayChangeOk = false;
+        }
+    }
+
+    // Verify text-selection / I-beam auto-fade (hardware alpha fade down & restore, zero yarn overlap)
+    bool textFadeOk = true;
+    {
+        if (LoadCursorW(nullptr, IDC_IBEAM) == LoadCursorW(nullptr, IDC_ARROW)) textFadeOk = false;
+        app.fadeOnTextSelect = true;
+        // Verify yarn active during hover fades in sync & switches cleanly to textSelecting when entering text
+        app.beginYarn(center.x / app.dpiScale, center.y / app.dpiScale);
+        app.dragging = true;
+        app.switchYarnToTextSelect();
+        if (app.yarnActive || app.dragging || !app.textSelecting) textFadeOk = false;
+        app.textHoverActive = true;
+        for (int i = 0; i < 25; ++i) { t += 16.0; app.renderFrame(t); }
+        if (app.catAlpha > 72.0 || app.yarnActive) textFadeOk = false;
+        app.textSelecting = false;
+        for (int i = 0; i < 30; ++i) { t += 16.0; app.renderFrame(t); }
+        if (app.catAlpha < 108.0 || app.catAlpha > 142.0) textFadeOk = false;
+        app.textHoverActive = false;
+        for (int i = 0; i < 40; ++i) { t += 16.0; app.renderFrame(t); }
+        if (app.catAlpha < 250.0) textFadeOk = false;
+    }
+
+    // Verify Liquid Glass tray menu renders cleanly in dark & light themes, dispatches real clicks, and leaks 0 handles
+    bool trayMenuOk = true;
+    long menuGdiDelta = 0, menuUsrDelta = 0;
+    {
+        cat::LiquidGlassMenu tm;
+        cat::LiquidGlassMenu::State st = app.getTrayMenuState();
+        std::vector<uint32_t> pxDark, pxLight;
+        int mw = 0, mh = 0;
+        // First render warms up process-wide GDI font cache (Microsoft YaHei UI / Uniscribe)
+        if (!tm.renderPreview(st, App::makeTrayCmdIds(), app.dpiScale, true, pxDark, mw, mh) || mw < 200 || mh < 300) {
+            trayMenuOk = false;
+        }
+        DWORD gdiM0 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        DWORD usrM0 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        if (!tm.renderPreview(st, App::makeTrayCmdIds(), app.dpiScale, false, pxLight, mw, mh) || pxLight.size() != pxDark.size()) {
+            trayMenuOk = false;
+        }
+        // Verify real Win32 WM_LBUTTONDOWN + SetCapture + ReleaseCapture/WM_CAPTURECHANGED + WM_LBUTTONUP click dispatch!
+        UINT clickedCmd = 0;
+        int clickCount = 0;
+        if (!tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
+                     [&]() { return st; },
+                     [&](UINT cid, bool) { clickedCmd = cid; ++clickCount; },
+                     false, false)) {
+            trayMenuOk = false;
+        } else {
+            // Click first coat segmented pill ("黑猫") -> must fire IDM_COAT_BLACK and keep panel open
+            int btnX = static_cast<int>(std::lround(65.0 * app.dpiScale));
+            int btnY = static_cast<int>(std::lround(91.0 * app.dpiScale));
+            SendMessageW(tm.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(btnX, btnY));
+            SendMessageW(tm.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(btnX, btnY));
+            if (clickCount != 1 || clickedCmd != IDM_COAT_BLACK || !tm.isOpen()) trayMenuOk = false;
+            // Click empty glass area inside card header -> must NOT close panel
+            int hdrX = static_cast<int>(std::lround(120.0 * app.dpiScale));
+            int hdrY = static_cast<int>(std::lround(42.0 * app.dpiScale));
+            SendMessageW(tm.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(hdrX, hdrY));
+            SendMessageW(tm.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(hdrX, hdrY));
+            if (!tm.isOpen()) trayMenuOk = false;
+            tm.close();
+        }
+        if (tm.isOpen()) trayMenuOk = false;
+        DWORD gdiM1 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        DWORD usrM1 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        menuGdiDelta = static_cast<long>(gdiM1) - static_cast<long>(gdiM0);
+        menuUsrDelta = static_cast<long>(usrM1) - static_cast<long>(usrM0);
+        if (menuGdiDelta != 0 || menuUsrDelta != 0) trayMenuOk = false;
+    }
+
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
@@ -2513,6 +2952,11 @@ int runSelfTest(HINSTANCE hInst) {
         << " dizzy_ok=" << (dizzyOk ? "true" : "false")
         << " fun_anims_ok=" << (funAnimsOk ? "true" : "false")
         << " fun_mask=" << funMask
+        << " display_change_ok=" << (displayChangeOk ? "true" : "false")
+        << " text_fade_ok=" << (textFadeOk ? "true" : "false")
+        << " tray_menu_ok=" << (trayMenuOk ? "true" : "false")
+        << " menu_gdi_delta=" << menuGdiDelta
+        << " menu_user_delta=" << menuUsrDelta
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
         << " user_delta=" << static_cast<long>(usrAfter - usrBefore)
         << " private_kb=" << (pmc.PrivateUsage / 1024)
@@ -2521,7 +2965,7 @@ int runSelfTest(HINSTANCE hInst) {
 
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
         !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk ||
-        !dizzyOk || !funAnimsOk) return 3;
+        !dizzyOk || !funAnimsOk || !displayChangeOk || !textFadeOk || !trayMenuOk) return 3;
     return 0;
 }
 
@@ -2598,10 +3042,29 @@ int runBench(HINSTANCE hInst, int seconds) {
     return 0;
 }
 
+void enablePerMonitorDpiAwareness() {
+    // 1) Win10 1703+ / Win11: Per-Monitor v2
+    if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+        using SetDpiCtxFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+        if (auto fn = reinterpret_cast<SetDpiCtxFn>(GetProcAddress(u32, "SetProcessDpiAwarenessContext"))) {
+            if (fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) return;
+        }
+    }
+    // 2) Win8.1 / early Win10: Per-Monitor v1 via shcore.dll
+    if (HMODULE sh = LoadLibraryW(L"shcore.dll")) {
+        using SetDpiAwareFn = HRESULT(WINAPI*)(int);
+        if (auto fn = reinterpret_cast<SetDpiAwareFn>(GetProcAddress(sh, "SetProcessDpiAwareness"))) {
+            if (SUCCEEDED(fn(2 /* PROCESS_PER_MONITOR_DPI_AWARE */))) return;
+        }
+    }
+    // 3) Win7 / Win8 fallback: System DPI aware
+    SetProcessDPIAware();
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    enablePerMonitorDpiAwareness();
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -2629,6 +3092,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         std::wstring outPath = argv[2];
         freeArgs();
         return runRenderCursors(outPath);
+    }
+    if (argc >= 3 && wcscmp(argv[1], L"--render-menu") == 0) {
+        std::wstring outDir = argv[2];
+        freeArgs();
+        return runRenderMenu(outDir);
     }
     if (argc >= 2 && wcscmp(argv[1], L"--bench") == 0) {
         int sec = (argc >= 3) ? std::max(1, _wtoi(argv[2])) : 4;
@@ -2778,6 +3246,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     // Clean teardown & restore cursor
     app.closing = true;
+    app.trayMenu.close();
     if (app.clipListening) { RemoveClipboardFormatListener(app.msgHwnd); app.clipListening = false; }
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
     if (app.waitTimer) { CancelWaitableTimer(app.waitTimer); CloseHandle(app.waitTimer); }

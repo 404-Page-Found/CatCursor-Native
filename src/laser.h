@@ -385,18 +385,40 @@ public:
         c.restore();
     }
 
+    static int cursorSizeForDpi(double dpiScale) {
+        using GetSystemMetricsForDpiFn = int(WINAPI*)(int, UINT);
+        static GetSystemMetricsForDpiFn fn = []() -> GetSystemMetricsForDpiFn {
+            HMODULE h = GetModuleHandleW(L"user32.dll");
+            return h ? reinterpret_cast<GetSystemMetricsForDpiFn>(GetProcAddress(h, "GetSystemMetricsForDpi")) : nullptr;
+        }();
+        int sz = 0;
+        if (fn && dpiScale > 0.0) {
+            UINT dpi = static_cast<UINT>(std::clamp(std::lround(dpiScale * 96.0), 96L, 480L));
+            sz = fn(SM_CXCURSOR, dpi);
+        }
+        if (sz <= 0) {
+            sz = GetSystemMetrics(SM_CXCURSOR);
+            if (dpiScale > 1.05 && sz <= 32) {
+                sz = static_cast<int>(std::lround(32.0 * dpiScale));
+            }
+        }
+        return std::max(32, sz);
+    }
+
     // Lazily cached hardware cursor bank so repeated bend states cost ZERO re-rasterization.
     // fullSync=true updates the 9 regular slots + 5 directional sticker resize slots;
     // fullSync=false updates only the 3 active slots for smooth wand sway.
     // Window resize slots are NEVER hidden (even when hiding the normal cursor during yarn dragging).
-    static bool apply(bool hidden, CursorStyle style = CursorStyle::CatnipWand, int qx = 0, int qy = 0, bool fullSync = true) {
+    static bool apply(bool hidden, CursorStyle style = CursorStyle::CatnipWand, int qx = 0, int qy = 0,
+                      bool fullSync = true, double dpiScale = 1.0) {
         if (style == CursorStyle::SystemNative) {
             return restore();
         }
-        int size = std::max(32, GetSystemMetrics(SM_CXCURSOR));
+        int size = cursorSizeForDpi(dpiScale);
         if (size != cache().size) {
             cleanupCache();
             cache().size = size;
+            fullSync = true; // DPI/cursor size changed: refresh all cursor slots cleanly
         }
 
         HICON tmpl = nullptr;

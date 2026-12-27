@@ -1450,8 +1450,9 @@ private:
         ctx.fill();
     }
 
-    // Draws a 3D circular patch (spherical cap) centered at local unit direction `dir` with cosine threshold `cosRad`.
-    static void fillEllipsoidCap(Canvas2D& ctx, const EllipsoidFrame& ef, Vec3 dir, double cosRad, RGBA col, int steps = 28) {
+    // Traces a 3D circular patch (spherical cap) path centered at local unit direction `dir` with cosine threshold `cosRad`.
+    // Returns true if visible and path was traced (so callers can fill() and optionally clip() to the exact cap!).
+    static bool traceEllipsoidCap(Canvas2D& ctx, const EllipsoidFrame& ef, Vec3 dir, double cosRad, int steps = 28) {
         dir = nrm(dir);
         const Vec3& s = ef.q;
         double t = dot(dir, s);
@@ -1461,9 +1462,8 @@ private:
         Vec3 r = nrm(q, (std::fabs(dir.y) < 0.9) ? nrm({dir.z, 0.0, -dir.x}) : Vec3{1, 0, 0});
         Vec3 g = cross(dir, r);
         double C = (V < 1e-5) ? (t > 0 ? -2.0 : 2.0) : (-cosRad * t / (sinR * V));
-        if (C >= 1.0 && t < cosRad) return;
+        if (C >= 1.0 && t < cosRad) return false;
 
-        ctx.setFillStyle(col);
         ctx.beginPath();
         if (C >= 1.0) {
             for (int i = 0; i < 36; ++i) {
@@ -1472,8 +1472,7 @@ private:
                 else ctx.lineTo(pt.first, pt.second);
             }
             ctx.closePath();
-            ctx.fill();
-            return;
+            return true;
         }
         double L = (C <= -1.0) ? PI : std::acos(C);
         auto capPt = [&](double ang) -> Vec3 {
@@ -1499,34 +1498,57 @@ private:
                 poly.push_back(ef.rim(aStart + da * static_cast<double>(i) / nRim));
             }
         }
-        if (poly.size() >= 3) {
-            size_t n = poly.size();
-            ctx.moveTo(0.5 * (poly[n - 1].first + poly[0].first), 0.5 * (poly[n - 1].second + poly[0].second));
-            for (size_t i = 0; i < n; ++i) {
-                const auto& cur = poly[i];
-                const auto& nxt = poly[(i + 1) % n];
-                ctx.quadraticCurveTo(cur.first, cur.second, 0.5 * (cur.first + nxt.first), 0.5 * (cur.second + nxt.second));
-            }
-            ctx.closePath();
-            ctx.fill();
+        if (poly.size() < 3) return false;
+        size_t n = poly.size();
+        ctx.moveTo(0.5 * (poly[n - 1].first + poly[0].first), 0.5 * (poly[n - 1].second + poly[0].second));
+        for (size_t i = 0; i < n; ++i) {
+            const auto& cur = poly[i];
+            const auto& nxt = poly[(i + 1) % n];
+            ctx.quadraticCurveTo(cur.first, cur.second, 0.5 * (cur.first + nxt.first), 0.5 * (cur.second + nxt.second));
         }
+        ctx.closePath();
+        return true;
     }
 
-    void drawJianzhouBands(Canvas2D& ctx, const SolvedRig& rig, RGBA color, bool hi) const {
+    // Draws a 3D circular patch (spherical cap) centered at local unit direction `dir` with cosine threshold `cosRad`.
+    static void fillEllipsoidCap(Canvas2D& ctx, const EllipsoidFrame& ef, Vec3 dir, double cosRad, RGBA col, int steps = 28) {
+        if (!traceEllipsoidCap(ctx, ef, dir, cosRad, steps)) return;
+        ctx.setFillStyle(col);
+        ctx.fill();
+    }
+
+    void drawJianzhouBands(Canvas2D& ctx,
+                           Vec3 bodyCenter, Vec3 right, Vec3 up, Vec3 fwd,
+                           double rx, double ry, double rz,
+                           Vec3 saddleDir, double saddleCos,
+                           RGBA color, bool hi) const {
         ctx.setFillStyle(color);
         ctx.beginPath();
-        auto spine = [&](double t) { return bez(rig.pelvis, rig.mid, rig.chest, t); };
-        for (double t : {0.04, 0.27, 0.52, 0.72}) {
-            Vec3 center = spine(t);
-            Vec3 along = nrm(sub(spine(t + 0.01), spine(t - 0.01)));
-            Vec3 normal = nrm(add(rig.back, along, -dot(rig.back, along)));
-            Vec3 across = cross(along, normal);
-            double radius = mix(14.6, 19.0 - 2.0 * t, rig.up);
+        // Sample 4 clean tabby bands strictly on the exact same 3D body ellipsoid & analytically clamped
+        // inside the saddle spherical cap (dot(p_unit, saddleDir) >= saddleCos) — zero nested clip() needed,
+        // zero belly spillover, and rock-solid during sleeping breathing!
+        for (double z_u : {-0.54, -0.18, 0.16, 0.46}) {
+            double rSec = std::sqrt(std::max(0.0, 1.0 - z_u * z_u));
+            if (rSec < 0.25) continue;
+            double cosMin = (saddleCos - z_u * saddleDir.z) / std::max(1e-4, rSec * saddleDir.y);
+            if (cosMin >= 0.96) continue;
+            double maxA = std::acos(clamp(cosMin, -0.98, 0.98)) * 0.95;
+            if (maxA < 0.22) continue;
+
+            // Keep tangent along spine direction
             drawStripeBand(ctx, [&](double k) -> BandPt {
-                double a = k * (t > 0.6 ? 0.84 : 1.21);
-                Vec3 n = add(add({}, normal, std::cos(a)), across, std::sin(a));
-                return {add(center, n, radius), n, along};
-            }, 2.3, hi ? 24 : 14, 4.0);
+                double a = k * maxA;
+                double cs = std::cos(a), sn = std::sin(a);
+                double ux = rSec * sn;
+                double uy = rSec * cs;
+                double uz = z_u;
+                Vec3 pt = add(add(add(bodyCenter, right, ux * rx), up, uy * ry), fwd, uz * rz);
+                // Outward ellipsoid surface normal
+                Vec3 n = nrm(add(add({right.x * (ux / rx), right.y * (ux / rx), right.z * (ux / rx)},
+                                     up, uy / ry),
+                                 fwd, uz / rz), up);
+                return {pt, n, fwd};
+            }, 2.15, hi ? 24 : 16, 6.5);
         }
         ctx.fill();
     }
@@ -1646,59 +1668,83 @@ private:
             ctx.fill();
         };
 
-        // Depth-tested tail bands.
-        auto paintTailPatches = [&]() {
-            auto paintTailSpan = [&](int iStart, int iEnd, RGBA col) {
+        // Per-sample surface-depth-tested tail bands, split cleanly against headEF.depth so curled
+        // sleeping tails NEVER flicker with breathing, NEVER get cut in half by white curled paws,
+        // and NEVER disconnect at the rump junction (Issue #9).
+        auto paintTailPatches = [&](bool onlyFrontOfHead, bool checkHeadSplit) {
+            auto sampleTail = [&](double u) -> Vec3 {
+                double cu = clamp(u, 0.0, static_cast<double>(TAIL_N));
+                int idx = std::min(TAIL_N - 1, static_cast<int>(std::floor(cu)));
+                return lerpV(rig.tail[idx], rig.tail[idx + 1], cu - idx);
+            };
+            auto tailVisibleAt = [&](double u, Proj2& outP, double& outR) -> bool {
+                outP = project(sampleTail(u));
+                outR = SolvedRig::tailR(u);
+                if (checkHeadSplit) {
+                    bool isFront = (outP.depth > headEF.depth);
+                    if (isFront != onlyFrontOfHead) return false;
+                }
+                // Compare the tail's front-facing SURFACE depth (center + radius) against occluders' surface depth
+                // so a curled tail hugging the belly/rump is never falsely clipped by its own radius deficit!
+                double otherD = depthAt(outP.x, outP.y, 1 << PART_TAIL);
+                double tol = (u < 2.5) ? (outR + 3.2) : (outR + 2.2);
+                return otherD <= outP.depth + tol;
+            };
+            auto paintTailSpan = [&](double uStart, double uEnd, RGBA col, double padR = 1.55) {
                 ctx.setFillStyle(col);
                 ctx.beginPath();
-                for (int i = iStart; i <= iEnd; ++i) {
-                    Proj2 p0 = project(rig.tail[i]);
-                    if (depthAt(p0.x, p0.y, 1 << PART_TAIL) <= p0.depth + 3.5) {
-                        double r0 = SolvedRig::tailR(i) + 1.4;
-                        ctx.moveTo(p0.x + r0, p0.y);
-                        ctx.arc(p0.x, p0.y, r0, 0.0, TAU);
-                    }
-                    if (i < iEnd) {
-                        Proj2 pm = project(lerpV(rig.tail[i], rig.tail[i + 1], 0.5));
-                        if (depthAt(pm.x, pm.y, 1 << PART_TAIL) <= pm.depth + 3.5) {
-                            double rm = SolvedRig::tailR(i + 0.5) + 1.4;
-                            ctx.moveTo(pm.x + rm, pm.y);
-                            ctx.arc(pm.x, pm.y, rm, 0.0, TAU);
-                        }
-                    }
+                int steps = std::max(1, static_cast<int>(std::ceil((uEnd - uStart) * 4.0)));
+                for (int s = 0; s <= steps; ++s) {
+                    double u = mix(uStart, uEnd, static_cast<double>(s) / steps);
+                    Proj2 p0; double rBase = 0.0;
+                    if (!tailVisibleAt(u, p0, rBase)) continue;
+                    double r0 = rBase + padR;
+                    ctx.moveTo(p0.x + r0, p0.y);
+                    ctx.arc(p0.x, p0.y, r0, 0.0, TAU);
                 }
                 ctx.fill();
             };
+
             if (rig.jianzhou) {
-                paintTailSpan(0, TAIL_N, JIANZHOU_TABBY);
-                // Flat-ended rings don't bleed into each other as the tail bends.
+                // Continuous warm tabby base from root (0) to tip (TAIL_N) seamlessly joining the rump saddle
+                paintTailSpan(0.0, static_cast<double>(TAIL_N), JIANZHOU_TABBY, 1.65);
+                // Smooth 3D curved dark-brown tabby rings along the visible tail segments (zero sharp quad corners)
                 ctx.setFillStyle(pal.stripe);
                 ctx.beginPath();
-                for (int i = 1; i < TAIL_N - 1; i += 2) {
-                    Proj2 a = project(rig.tail[i-1]), b = project(rig.tail[i]);
-                    double r = SolvedRig::tailR(i) + 1.1;
-                    if (depthAt(b.x, b.y, 1 << PART_TAIL) > b.depth + r) continue;
-                    double w = r / std::max(0.1, std::hypot(b.x-a.x, b.y-a.y));
-                    double x = (b.y-a.y)*w, y = (a.x-b.x)*w;
-                    ctx.moveTo(a.x+x, a.y+y);
-                    ctx.lineTo(b.x+x, b.y+y);
-                    ctx.lineTo(b.x-x, b.y-y);
-                    ctx.lineTo(a.x-x, a.y-y);
-                    ctx.closePath();
+                for (double m : {1.4, 3.2, 5.0, 6.8, 8.6, 10.2}) {
+                    Proj2 pc; double rBase = 0.0;
+                    if (!tailVisibleAt(m, pc, rBase)) continue;
+                    Vec3 pt3 = sampleTail(m);
+                    Vec3 tan3 = nrm(sub(sampleTail(m + 0.35), sampleTail(m - 0.35)), {0, 1, 0});
+                    Vec3 refN = nrm(add(Vec3{0.0, SE, CE}, tan3, -dot({0.0, SE, CE}, tan3)), {0, 1, 0});
+                    Vec3 sideN = cross(tan3, refN);
+                    double rad = rBase + 1.25;
+                    drawStripeBand(ctx, [&](double k) -> BandPt {
+                        double a = k * 1.65;
+                        Vec3 n = add(add({}, refN, std::cos(a)), sideN, std::sin(a));
+                        return {add(pt3, n, rad), n, tan3};
+                    }, 1.05, 10, rBase + 2.8, false);
                 }
                 ctx.fill();
-                paintTailSpan(TAIL_N-1, TAIL_N, pal.stripe);
+                // Dark tail tip cap
+                paintTailSpan(static_cast<double>(TAIL_N) - 1.15, static_cast<double>(TAIL_N), pal.stripe, 1.45);
                 return;
             }
-            paintTailSpan(3, 6, colOrange);
-            paintTailSpan(7, TAIL_N, colBlack);
+            paintTailSpan(2.8, 6.2, colOrange, 1.55);
+            paintTailSpan(6.3, static_cast<double>(TAIL_N), colBlack, 1.55);
         };
 
         // Keep saddle markings on the back, leaving the chest and belly white.
         auto paintBodyPatches = [&]() {
             if (rig.jianzhou) {
-                fillEllipsoidCap(ctx, bodyEF, {0, 1, -0.24}, 0.42, JIANZHOU_TABBY);
-                drawJianzhouBands(ctx, rig, pal.stripe, hi);
+                // Slightly fuller rear saddle wrap ({0, 0.96, -0.34}, cos 0.36) joins the tail root cleanly
+                // while keeping chest, belly, and socks crisp white; bands stay strictly inside the saddle cap.
+                Vec3 saddleDir = nrm({0.0, 0.96, -0.34});
+                constexpr double saddleCos = 0.36;
+                fillEllipsoidCap(ctx, bodyEF, saddleDir, saddleCos, JIANZHOU_TABBY, 32);
+                drawJianzhouBands(ctx, bodyCenter, right, up, fwd,
+                                  bodyR + 1.4, bodyR + 1.2, halfLen + bodyR + 1.5,
+                                  saddleDir, saddleCos, pal.stripe, hi);
                 return;
             }
             // Warm orange patch on upper-right back & shoulder (kept high enough so chest/neck stays white)
@@ -1712,15 +1758,17 @@ private:
         };
 
         // Re-paint white lower socks & paws using per-point depth testing so rear legs never cut ugly holes
-        // into the torso's calico/tabby rump patches or flicker in depth during walk/run/back views (Issue #8).
-        auto paintCloserWhiteLegs = [&](double refDepth) {
+        // into the torso's calico/tabby rump patches or slice across curled sleeping tails (Issue #8, #9).
+        auto paintCloserWhiteLegs = [&](double refDepth, bool frontPawsOverHead) {
             ctx.setFillStyle(colWhite);
             for (int idx = 0; idx < 4; ++idx) {
                 const auto& lg = rig.legs[idx];
+                if (frontPawsOverHead && !lg.front) continue;
                 Proj2 pawP = project(lg.paw);
                 Proj2 kneeP = project(lg.knee);
                 if (std::max(pawP.depth, kneeP.depth) <= refDepth + 1.5) continue;
                 int legMask = (1 << (idx + 1));
+                double zTol = frontPawsOverHead ? 0.5 : 2.0;
                 Vec3 aA = lerpV(lg.hip, lg.front ? rig.chest : rig.pelvis, 0.22);
                 Vec3 midK{lg.knee.x * 1.7 - (lg.hip.x + lg.paw.x) * 0.35,
                           lg.knee.y * 1.7 - (lg.hip.y + lg.paw.y) * 0.35,
@@ -1734,13 +1782,13 @@ private:
                 for (int s = sStart; s <= 6; ++s) {
                     double t = static_cast<double>(s) / 6.0;
                     Proj2 pt = project(bez(aA, midK, lg.paw, t));
-                    if (depthAt(pt.x, pt.y, legMask) > pt.depth + 2.2) continue;
+                    if (depthAt(pt.x, pt.y, legMask) > pt.depth + zTol) continue;
                     double rad = (1 - t) * (1 - t) * r0 + 2 * t * (1 - t) * r1 + t * t * 5.0;
                     ctx.moveTo(pt.x + rad, pt.y);
                     ctx.arc(pt.x, pt.y, rad, 0.0, TAU);
                 }
                 Proj2 fp = project(lg.foot);
-                if (depthAt(fp.x, fp.y, legMask) <= fp.depth + 2.2) {
+                if (depthAt(fp.x, fp.y, legMask) <= fp.depth + zTol) {
                     ctx.moveTo(fp.x + 5.5, fp.y);
                     ctx.arc(fp.x, fp.y, 5.5, 0.0, TAU);
                 }
@@ -1782,23 +1830,24 @@ private:
             fillEllipsoidCap(ctx, headCapEF, {0.38, 0.44, -0.82}, 0.70, colOrange);
         };
 
-        // Depth-ordered painter's pass (clean 3D layering from all 360 deg!)
-        double tailDepth = project(rig.tail[TAIL_N / 2]).depth;
-        bool tailInFrontOfBody = (tailDepth > bodyEF.depth);
+        // Strict depth-ordered painter's pass (eliminates curled sleeping-tail flicker & paw-cut holes!):
+        // - Body & body-level white legs ALWAYS paint before surface-depth-tested tail segments,
+        //   so curled tails stay rock-solid across breathing cycles and never get punched by white paws.
+        // - Head splits behind-head vs in-front-of-head tail segments cleanly with zero edge bleed.
         bool headInFrontOfBody = (headEF.depth >= bodyEF.depth - 2.0);
-        bool tailInFrontOfHead = (tailDepth > headEF.depth + 4.0);
-
-        if (!tailInFrontOfBody) paintTailPatches();
-        if (!headInFrontOfBody) paintHeadAndEars();
-
-        paintBodyPatches();
-        paintCloserWhiteLegs(bodyEF.depth);
-
-        if (tailInFrontOfBody && !tailInFrontOfHead) paintTailPatches();
-        if (headInFrontOfBody) paintHeadAndEars();
-        if (tailInFrontOfBody && tailInFrontOfHead) paintTailPatches();
-
-        paintCloserWhiteLegs(headEF.depth + 4.0);
+        if (!headInFrontOfBody) {
+            paintHeadAndEars();
+            paintBodyPatches();
+            paintCloserWhiteLegs(bodyEF.depth, false);
+            paintTailPatches(false, false); // all surface-visible tail segments over back-facing body/legs
+        } else {
+            paintBodyPatches();
+            paintCloserWhiteLegs(bodyEF.depth, false);
+            paintTailPatches(false, true);  // tail segments visible over body/legs, behind head
+            paintHeadAndEars();
+            paintTailPatches(true, true);   // tail segments truly closer than head
+            paintCloserWhiteLegs(headEF.depth + 4.0, true); // raised front paws over cheek (e.g. GroomPaw/PawSwat)
+        }
     }
 
     struct DecalPt { double u, v, f; bool ok; };
