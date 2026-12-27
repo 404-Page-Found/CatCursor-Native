@@ -1730,8 +1730,8 @@ private:
                 paintTailSpan(static_cast<double>(TAIL_N) - 1.15, static_cast<double>(TAIL_N), pal.stripe, 1.45);
                 return;
             }
-            paintTailSpan(2.8, 6.2, colOrange, 1.55);
-            paintTailSpan(6.3, static_cast<double>(TAIL_N), colBlack, 1.55);
+            paintTailSpan(0.0, 6.35, colOrange, 1.55);
+            paintTailSpan(6.2, static_cast<double>(TAIL_N), colBlack, 1.55);
         };
 
         // Keep saddle markings on the back, leaving the chest and belly white.
