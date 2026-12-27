@@ -66,6 +66,9 @@ constexpr UINT IDM_TEXT_FADE         = 1039;
 constexpr UINT IDM_YARN_ALWAYS       = 1040;
 constexpr UINT IDM_YARN_HIDE_FILE    = 1041;
 constexpr UINT IDM_YARN_OFF          = 1042;
+constexpr UINT IDM_LANG_AUTO         = 1045;
+constexpr UINT IDM_LANG_ZH           = 1046;
+constexpr UINT IDM_LANG_EN           = 1047;
 constexpr UINT IDM_TOGGLE            = 1020;
 constexpr UINT IDM_EXIT              = 1021;
 
@@ -79,6 +82,16 @@ enum class YarnMode : int {
     HideOnFileDrag = 1, // 拖动文件时自动隐藏毛线球（保持光标可见）
     Disabled       = 2  // 全部关闭毛线球
 };
+
+enum class LangMode : int {
+    Auto = 0, // 跟随系统语言（非中文系统自动使用英文）
+    Zh   = 1, // 简体中文
+    En   = 2  // English
+};
+
+bool isSystemChinese() {
+    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+}
 
 constexpr UINT_PTR IDT_FULLSCREEN_CHECK = 1;
 
@@ -644,6 +657,7 @@ struct App {
     int fpsCap = 0;   // 0 = auto (up to monitor Hz, adaptive 30Hz calm), 60, 30
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
     YarnMode yarnMode = YarnMode::HideOnFileDrag;
+    LangMode langMode = LangMode::Auto;
     bool autoPauseFullscreen = true;
     bool hideFromCapture = false;
     bool funAnimations = true;
@@ -721,6 +735,14 @@ struct App {
     bool trayAdded = false;
     cat::LiquidGlassMenu trayMenu;
 
+    bool useEnglish() const {
+        return (langMode == LangMode::En) || (langMode == LangMode::Auto && !isSystemChinese());
+    }
+
+    const wchar_t* trayTipRunning() const { return useEnglish() ? L"CatCursor" : L"猫猫光标"; }
+    const wchar_t* trayTipPaused() const  { return useEnglish() ? L"CatCursor · Paused" : L"猫猫光标 · 已暂停"; }
+    const wchar_t* trayTipSilent() const  { return useEnglish() ? L"CatCursor · Fullscreen Silent" : L"猫猫光标 · 全屏自动静默中"; }
+
     std::wstring prefsPath() const { return getExeDir() + L"\\preferences.txt"; }
 
     static cat::CatCoat parseCoatName(const std::string& raw) {
@@ -783,6 +805,10 @@ struct App {
         if (f >> tf && (tf == 0 || tf == 1)) {
             fadeOnTextSelect = (tf != 0);
         }
+        int lm = 0;
+        if (f >> lm && (lm >= 0 && lm <= 2)) {
+            langMode = static_cast<LangMode>(lm);
+        }
         return true;
     }
 
@@ -795,7 +821,8 @@ struct App {
           << static_cast<int>(yarnMode) << "\n"
           << (hideFromCapture ? 1 : 0) << "\n"
           << (funAnimations ? 1 : 0) << "\n"
-          << (fadeOnTextSelect ? 1 : 0) << "\n";
+          << (fadeOnTextSelect ? 1 : 0) << "\n"
+          << static_cast<int>(langMode) << "\n";
         f.flush();
         return f.good();
     }
@@ -831,6 +858,7 @@ struct App {
         if (readDword(L"HideFromCapture", v) && v <= 1) { hideFromCapture = (v != 0); anyLoaded = true; }
         if (readDword(L"FunAnimations", v) && v <= 1) { funAnimations = (v != 0); anyLoaded = true; }
         if (readDword(L"FadeOnTextSelect", v) && v <= 1) { fadeOnTextSelect = (v != 0); anyLoaded = true; }
+        if (readDword(L"Language", v) && v <= 2) { langMode = static_cast<LangMode>(v); anyLoaded = true; }
         RegCloseKey(key);
         return anyLoaded;
     }
@@ -859,6 +887,7 @@ struct App {
         writeDword(L"HideFromCapture", hideFromCapture ? 1u : 0u);
         writeDword(L"FunAnimations", funAnimations ? 1u : 0u);
         writeDword(L"FadeOnTextSelect", fadeOnTextSelect ? 1u : 0u);
+        writeDword(L"Language", static_cast<DWORD>(langMode));
         RegCloseKey(key);
         return ok;
     }
@@ -1004,7 +1033,7 @@ struct App {
         nid.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
                                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
         if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-        wcsncpy_s(nid.szTip, L"猫猫光标", _TRUNCATE);
+        wcsncpy_s(nid.szTip, trayTipRunning(), _TRUNCATE);
         trayAdded = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
     }
 
@@ -1026,6 +1055,7 @@ struct App {
             IDM_CUR_CATNIP, IDM_CUR_CATNIP_STATIC, IDM_CUR_LASER_DOT, IDM_CUR_NATIVE,
             IDM_YARN_HIDE_FILE, IDM_YARN_ALWAYS, IDM_YARN_OFF,
             IDM_FPS_AUTO, IDM_FPS_60, IDM_FPS_30,
+            IDM_LANG_AUTO, IDM_LANG_ZH, IDM_LANG_EN,
             IDM_AUTO_FS, IDM_FUN_ANIMS, IDM_TEXT_FADE, IDM_HIDE_CAPTURE, IDM_AUTOSTART,
             IDM_TOGGLE, IDM_EXIT
         };
@@ -1038,6 +1068,8 @@ struct App {
         st.cursorStyle = static_cast<int>(cursorStyle);
         st.yarnMode = static_cast<int>(yarnMode);
         st.fpsCap = fpsCap;
+        st.langMode = static_cast<int>(langMode);
+        st.isEnglish = useEnglish();
         st.autoPauseFs = autoPauseFullscreen;
         st.funAnims = funAnimations;
         st.textFade = fadeOnTextSelect;
@@ -1061,6 +1093,21 @@ struct App {
             case IDM_FPS_AUTO:    fpsCap = 0;    savePrefs(); break;
             case IDM_FPS_60:      fpsCap = 60;   savePrefs(); break;
             case IDM_FPS_30:      fpsCap = 30;   savePrefs(); break;
+            case IDM_LANG_AUTO:
+                langMode = LangMode::Auto;
+                savePrefs();
+                updateTrayTip(suspended ? (userPaused ? trayTipPaused() : trayTipSilent()) : trayTipRunning());
+                break;
+            case IDM_LANG_ZH:
+                langMode = LangMode::Zh;
+                savePrefs();
+                updateTrayTip(suspended ? (userPaused ? trayTipPaused() : trayTipSilent()) : trayTipRunning());
+                break;
+            case IDM_LANG_EN:
+                langMode = LangMode::En;
+                savePrefs();
+                updateTrayTip(suspended ? (userPaused ? trayTipPaused() : trayTipSilent()) : trayTipRunning());
+                break;
             case IDM_CUR_CATNIP:
                 cursorStyle = cat::CursorStyle::CatnipWand;
                 wandQx = wandQy = 0;
@@ -1130,7 +1177,10 @@ struct App {
                 break;
             case IDM_AUTOSTART:
                 if (!setAutoStart(!isAutoStartEnabled()))
-                    MessageBoxW(msgHwnd, L"设置开机自启动失败（注册表写入被拒绝）。", L"CatCursor", MB_OK | MB_ICONWARNING);
+                    MessageBoxW(msgHwnd,
+                        useEnglish() ? L"Failed to update startup setting (registry access denied)."
+                                     : L"设置开机自启动失败（注册表写入被拒绝）。",
+                        L"CatCursor", MB_OK | MB_ICONWARNING);
                 break;
             case IDM_TOGGLE:      togglePause(); break;
             case IDM_EXIT:        DestroyWindow(msgHwnd); break;
@@ -1579,7 +1629,8 @@ struct App {
             if (now > fpsStartMs + 3500.0) {
                 double fps = 1000.0 * fpsFrames / (now - fpsStartMs - 500.0);
                 wchar_t tip[128];
-                swprintf_s(tip, L"猫猫光标 · fps %.1f worstMs %.1f", fps, fpsWorstMs);
+                swprintf_s(tip, useEnglish() ? L"CatCursor · fps %.1f worstMs %.1f"
+                                             : L"猫猫光标 · fps %.1f worstMs %.1f", fps, fpsWorstMs);
                 updateTrayTip(tip);
                 fpsStartMs = now;
                 fpsFrames = 0;
@@ -1778,7 +1829,7 @@ struct App {
         bool wantSuspend = userPaused || (autoPauseFullscreen && autoPaused);
         if (wantSuspend == suspended) {
             if (suspended) {
-                updateTrayTip(userPaused ? L"猫猫光标 · 已暂停" : L"猫猫光标 · 全屏自动静默中");
+                updateTrayTip(userPaused ? trayTipPaused() : trayTipSilent());
             }
             return;
         }
@@ -1808,7 +1859,7 @@ struct App {
             restoreCursor();
             ctrl.reset();
             catWin.hide(false);
-            updateTrayTip(userPaused ? L"猫猫光标 · 已暂停" : L"猫猫光标 · 全屏自动静默中");
+            updateTrayTip(userPaused ? trayTipPaused() : trayTipSilent());
         } else {
             installMouseHook();
             POINT pt{};
@@ -1821,7 +1872,7 @@ struct App {
                 applyCursor(false, true);
             }
             if (funAnimations && ctrl) ctrl->meow(0.65);
-            updateTrayTip(L"猫猫光标");
+            updateTrayTip(trayTipRunning());
             armNextTimer(now);
         }
     }
@@ -2260,6 +2311,8 @@ int runRenderMenu(const std::wstring& outDir) {
     st.cursorStyle = 0; // CatnipWand
     st.yarnMode = 1;    // HideOnFileDrag
     st.fpsCap = 0;      // Auto
+    st.langMode = 0;    // Auto
+    st.isEnglish = false;
     st.autoPauseFs = true;
     st.funAnims = true;
     st.textFade = true;
@@ -2270,13 +2323,27 @@ int runRenderMenu(const std::wstring& outDir) {
     int w = 0, h = 0;
     bool ok = true;
     if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, true, px, w, h) ||
-        !savePremulBgraAsPng(outDir + L"\\menu_dark.png", px.data(), w, h, false)) {
+        !savePremulBgraAsPng(outDir + L"\\menu_dark_zh.png", px.data(), w, h, false)) {
         ok = false;
     }
-    st.coat = 3; // Jianzhou on Light preview for variety
+    st.coat = 3; // Jianzhou on Light ZH preview
     st.sizeVal = 116;
     if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, false, px, w, h) ||
-        !savePremulBgraAsPng(outDir + L"\\menu_light.png", px.data(), w, h, false)) {
+        !savePremulBgraAsPng(outDir + L"\\menu_light_zh.png", px.data(), w, h, false)) {
+        ok = false;
+    }
+    st.coat = 3; // Jianzhou on Dark EN preview (tests longest English coat name!)
+    st.sizeVal = 78;
+    st.langMode = 2;
+    st.isEnglish = true;
+    if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, true, px, w, h) ||
+        !savePremulBgraAsPng(outDir + L"\\menu_dark_en.png", px.data(), w, h, false)) {
+        ok = false;
+    }
+    st.coat = 1; // Orange on Light EN preview
+    st.sizeVal = 116;
+    if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, false, px, w, h) ||
+        !savePremulBgraAsPng(outDir + L"\\menu_light_en.png", px.data(), w, h, false)) {
         ok = false;
     }
     return ok ? 0 : 1;
@@ -2526,6 +2593,7 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->yarnMode = YarnMode::HideOnFileDrag;
         wApp->hideFromCapture = true;
         wApp->fadeOnTextSelect = false;
+        wApp->langMode = LangMode::En;
 
         std::wstring tmpPref = getExeDir() + L"\\build\\selftest_prefs.txt";
         CreateDirectoryW((getExeDir() + L"\\build").c_str(), nullptr);
@@ -2535,7 +2603,7 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->coat != wApp->coat || rFile->sizeVal != wApp->sizeVal || rFile->fpsCap != wApp->fpsCap ||
             rFile->cursorStyle != wApp->cursorStyle || rFile->autoPauseFullscreen != wApp->autoPauseFullscreen ||
             rFile->yarnMode != wApp->yarnMode || rFile->hideFromCapture != wApp->hideFromCapture ||
-            rFile->fadeOnTextSelect != wApp->fadeOnTextSelect) {
+            rFile->fadeOnTextSelect != wApp->fadeOnTextSelect || rFile->langMode != wApp->langMode) {
             prefsOk = false;
         }
         DeleteFileW(tmpPref.c_str());
@@ -2546,10 +2614,14 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->coat != wApp->coat || rReg->sizeVal != wApp->sizeVal || rReg->fpsCap != wApp->fpsCap ||
             rReg->cursorStyle != wApp->cursorStyle || rReg->autoPauseFullscreen != wApp->autoPauseFullscreen ||
             rReg->yarnMode != wApp->yarnMode || rReg->hideFromCapture != wApp->hideFromCapture ||
-            rReg->fadeOnTextSelect != wApp->fadeOnTextSelect) {
+            rReg->fadeOnTextSelect != wApp->fadeOnTextSelect || rReg->langMode != wApp->langMode) {
             prefsOk = false;
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
+        // Verify language resolution rules: En -> true, Zh -> false, Auto -> !isSystemChinese()
+        rReg->langMode = LangMode::En;   if (!rReg->useEnglish()) prefsOk = false;
+        rReg->langMode = LangMode::Zh;   if (rReg->useEnglish())  prefsOk = false;
+        rReg->langMode = LangMode::Auto; if (rReg->useEnglish() != !isSystemChinese()) prefsOk = false;
     }
 
     // Verify responsive dizzy triggers (both CW & CCW circle swirls with matching spin direction & tail trail,
@@ -2924,6 +2996,7 @@ int runSelfTest(HINSTANCE hInst) {
         }
         DWORD gdiM0 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         DWORD usrM0 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        st.langMode = 2; st.isEnglish = true;
         if (!tm.renderPreview(st, App::makeTrayCmdIds(), app.dpiScale, false, pxLight, mw, mh) || pxLight.size() != pxDark.size()) {
             trayMenuOk = false;
         }
@@ -2936,15 +3009,21 @@ int runSelfTest(HINSTANCE hInst) {
                      false, false)) {
             trayMenuOk = false;
         } else {
-            // Click first coat segmented pill ("黑猫") -> must fire IDM_COAT_BLACK and keep panel open
+            // Click first coat segmented pill ("黑猫"/"Black") -> must fire IDM_COAT_BLACK and keep panel open
             int btnX = static_cast<int>(std::lround(65.0 * app.dpiScale));
-            int btnY = static_cast<int>(std::lround(91.0 * app.dpiScale));
+            int btnY = static_cast<int>(std::lround(87.0 * app.dpiScale));
             SendMessageW(tm.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(btnX, btnY));
             SendMessageW(tm.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(btnX, btnY));
             if (clickCount != 1 || clickedCmd != IDM_COAT_BLACK || !tm.isOpen()) trayMenuOk = false;
+            // Click EN pill in the Language row -> must fire IDM_LANG_EN and keep panel open
+            int langX = static_cast<int>(std::lround(265.0 * app.dpiScale));
+            int langY = static_cast<int>(std::lround(496.0 * app.dpiScale));
+            SendMessageW(tm.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(langX, langY));
+            SendMessageW(tm.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(langX, langY));
+            if (clickCount != 2 || clickedCmd != IDM_LANG_EN || !tm.isOpen()) trayMenuOk = false;
             // Click empty glass area inside card header -> must NOT close panel
             int hdrX = static_cast<int>(std::lround(120.0 * app.dpiScale));
-            int hdrY = static_cast<int>(std::lround(42.0 * app.dpiScale));
+            int hdrY = static_cast<int>(std::lround(40.0 * app.dpiScale));
             SendMessageW(tm.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(hdrX, hdrY));
             SendMessageW(tm.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(hdrX, hdrY));
             if (!tm.isOpen()) trayMenuOk = false;
@@ -3215,7 +3294,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app.autoPaused = app.autoPauseFullscreen ? isFullscreenOrGameActive() : false;
     if (app.autoPaused) {
         app.suspended = true;
-        app.updateTrayTip(L"猫猫光标 · 全屏自动静默中");
+        app.updateTrayTip(app.trayTipSilent());
     } else {
         if (!app.installMouseHook()) {
             app.closing = true;

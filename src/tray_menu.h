@@ -26,6 +26,8 @@ public:
         int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 2=CatnipStatic, 3=LaserDot
         int yarnMode = 1;          // 0=Always, 1=HideOnFileDrag, 2=Disabled
         int fpsCap = 0;            // 0=Auto, 60, 30
+        int langMode = 0;          // 0=Auto, 1=Zh, 2=En
+        bool isEnglish = false;    // resolved display language
         bool autoPauseFs = true;
         bool funAnims = true;
         bool textFade = true;
@@ -49,6 +51,7 @@ public:
         UINT curCatnip, curCatnipStatic, curLaserDot, curNative;
         UINT yarnHideFile, yarnAlways, yarnOff;
         UINT fpsAuto, fps60, fps30;
+        UINT langAuto, langZh, langEn;
         UINT autoFs, funAnims, textFade, hideCapture, autoStart;
         UINT togglePause, exitApp;
     };
@@ -231,7 +234,7 @@ public:
 private:
     static constexpr wchar_t kClassName[] = L"CatCursorLiquidGlassMenu";
     static constexpr double SHADOW_PAD = 18.0; // soft floating drop shadow margin (DIP)
-    static constexpr double CARD_W     = 296.0;
+    static constexpr double CARD_W     = 306.0;
     static constexpr double CARD_R     = 20.0; // Apple Liquid Glass large corner radius
     static constexpr double PAD_X      = 13.0;
 
@@ -241,6 +244,7 @@ private:
         SegCursor,
         SegYarn,
         SegFps,
+        SegLang,
         Toggle,
         ActionBtn
     };
@@ -249,15 +253,17 @@ private:
         double x, y, w, h; // DIP relative to window top-left (including SHADOW_PAD)
         ItemKind kind;
         UINT cmdId;
-        int val;           // coat/size/cursor/yarn/fps enum value
+        int val;           // coat/size/cursor/yarn/fps/lang enum value
         bool closeAfter;
         bool destructive;
-        const wchar_t* label;
+        const wchar_t* labelZh;
+        const wchar_t* labelEn;
     };
 
     struct SectionHeader {
         double x, y;
-        const wchar_t* label;
+        const wchar_t* labelZh;
+        const wchar_t* labelEn;
     };
 
     struct TrackRect {
@@ -420,94 +426,102 @@ private:
         const double innerW = CARD_W - PAD_X * 2.0;
 
         // Top header bar (title + status pill)
-        double y = oy + 12.0;
+        double y = oy + 11.0;
         headerBarY_ = y;
-        y += 28.0;
+        y += 26.0;
 
-        auto addSegmentedRow = [&](const wchar_t* secTitle, double h, ItemKind kind,
-                                   const std::vector<std::tuple<const wchar_t*, UINT, int>>& segs) {
-            headers_.push_back({innerX + 4.0, y, secTitle});
-            y += 17.0;
+        struct SegDef { const wchar_t* zh; const wchar_t* en; UINT cmdId; int val; };
+        auto addSegmentedRow = [&](const wchar_t* secZh, const wchar_t* secEn, double h, double gapAfter,
+                                   ItemKind kind, const std::vector<SegDef>& segs) {
+            headers_.push_back({innerX + 4.0, y, secZh, secEn});
+            y += 16.0;
             tracks_.push_back({innerX, y, innerW, h, h * 0.5});
             const double pad = 2.5;
             const double gap = 2.0;
             const int n = static_cast<int>(segs.size());
             const double sw = (innerW - pad * 2.0 - gap * (n - 1)) / n;
             for (int i = 0; i < n; ++i) {
-                const auto& [lbl, cid, val] = segs[i];
+                const auto& sd = segs[i];
                 items_.push_back({
                     innerX + pad + i * (sw + gap), y + pad, sw, h - pad * 2.0,
-                    kind, cid, val, false, false, lbl
+                    kind, sd.cmdId, sd.val, false, false, sd.zh, sd.en
                 });
             }
-            y += h + 9.0;
+            y += h + gapAfter;
         };
 
-        // 1) Merged Cat Coat selector (4-way Apple Segmented Control with coat swatch dots)
-        addSegmentedRow(L"猫咪花色", 33.0, ItemKind::SegCoat, {
-            {L"黑猫", ids_.coatBlack,    0},
-            {L"橘猫", ids_.coatOrange,   1},
-            {L"三花", ids_.coatCalico,   2},
-            {L"简州", ids_.coatJianzhou, 3},
+        // 1) Merged Cat Coat selector (4-way Segmented Control with coat swatch dots)
+        addSegmentedRow(L"猫咪花色", L"Cat Coat", 32.0, 7.5, ItemKind::SegCoat, {
+            {L"黑猫", L"Black",    ids_.coatBlack,    0},
+            {L"橘猫", L"Orange",   ids_.coatOrange,   1},
+            {L"三花", L"Calico",   ids_.coatCalico,   2},
+            {L"简州", L"Jianzhou", ids_.coatJianzhou, 3},
         });
 
         // 2) Merged Cat Size selector (3-way Segmented Control: 小 / 中 / 大)
-        addSegmentedRow(L"猫咪尺寸", 29.0, ItemKind::SegSize, {
-            {L"小", ids_.sizeSmall,  55},
-            {L"中", ids_.sizeMedium, 78},
-            {L"大", ids_.sizeLarge, 116},
+        addSegmentedRow(L"猫咪尺寸", L"Cat Size", 27.0, 7.5, ItemKind::SegSize, {
+            {L"小", L"Small",  ids_.sizeSmall,  55},
+            {L"中", L"Medium", ids_.sizeMedium, 78},
+            {L"大", L"Large",  ids_.sizeLarge, 116},
         });
 
         // 3) Merged Cursor Style selector (4-way Segmented Control)
-        addSegmentedRow(L"指针样式", 29.0, ItemKind::SegCursor, {
-            {L"弹性棒", ids_.curCatnip,       0},
-            {L"静态棒", ids_.curCatnipStatic, 2},
-            {L"小红点", ids_.curLaserDot,     3},
-            {L"原指针", ids_.curNative,       1},
+        addSegmentedRow(L"指针样式", L"Cursor Style", 27.0, 7.5, ItemKind::SegCursor, {
+            {L"弹性棒", L"Flex",   ids_.curCatnip,       0},
+            {L"静态棒", L"Static", ids_.curCatnipStatic, 2},
+            {L"小红点", L"Laser",  ids_.curLaserDot,     3},
+            {L"原指针", L"Native", ids_.curNative,       1},
         });
 
         // 4) Merged Yarn Ball mode (3-way) + FPS Cap (3-way)
-        addSegmentedRow(L"拖动毛线球", 29.0, ItemKind::SegYarn, {
-            {L"拖文件隐藏", ids_.yarnHideFile, 1},
-            {L"始终显示",   ids_.yarnAlways,   0},
-            {L"仅伸爪推",   ids_.yarnOff,      2},
+        addSegmentedRow(L"拖动毛线球", L"Drag Yarn Ball", 27.0, 7.5, ItemKind::SegYarn, {
+            {L"拖文件隐藏", L"Hide on File", ids_.yarnHideFile, 1},
+            {L"始终显示",   L"Always",       ids_.yarnAlways,   0},
+            {L"仅伸爪推",   L"Push Only",    ids_.yarnOff,      2},
         });
 
-        addSegmentedRow(L"刷新率上限", 29.0, ItemKind::SegFps, {
-            {L"自动高刷", ids_.fpsAuto, 0},
-            {L"60 FPS",  ids_.fps60,  60},
-            {L"30 FPS",  ids_.fps30,  30},
+        addSegmentedRow(L"刷新率上限", L"Frame Rate Cap", 27.0, 7.5, ItemKind::SegFps, {
+            {L"自动高刷", L"Auto",   ids_.fpsAuto, 0},
+            {L"60 FPS",  L"60 FPS", ids_.fps60,  60},
+            {L"30 FPS",  L"30 FPS", ids_.fps30,  30},
         });
 
-        dividers_.push_back(y + 1.0);
-        y += 8.0;
+        dividers_.push_back(y + 0.5);
+        y += 7.0;
 
-        // 5) 5 iOS/macOS Liquid Glass toggle switch rows
-        struct ToggleDef { const wchar_t* label; UINT cmdId; int val; };
+        // 5) 5 Toggle switch rows
+        struct ToggleDef { const wchar_t* zh; const wchar_t* en; UINT cmdId; int val; };
         const ToggleDef toggles[] = {
-            {L"全屏/游戏自动静默",   ids_.autoFs,      0},
-            {L"趣味互动彩蛋",        ids_.funAnims,    1},
-            {L"选字/输入时自动半透明", ids_.textFade,   2},
-            {L"截图/录屏时隐藏",     ids_.hideCapture, 3},
-            {L"开机自启动",          ids_.autoStart,   4},
+            {L"全屏/游戏自动静默",     L"Auto-Pause in Fullscreen", ids_.autoFs,      0},
+            {L"趣味互动彩蛋",          L"Playful Animations",       ids_.funAnims,    1},
+            {L"选字/输入时自动半透明", L"Auto-Fade on Text Select", ids_.textFade,    2},
+            {L"截图/录屏时隐藏",       L"Hide from Screen Capture", ids_.hideCapture, 3},
+            {L"开机自启动",            L"Launch at Startup",        ids_.autoStart,   4},
         };
         for (const auto& td : toggles) {
             items_.push_back({
-                innerX - 2.0, y, innerW + 4.0, 29.0,
-                ItemKind::Toggle, td.cmdId, td.val, false, false, td.label
+                innerX - 2.0, y, innerW + 4.0, 27.5,
+                ItemKind::Toggle, td.cmdId, td.val, false, false, td.zh, td.en
             });
-            y += 30.0;
+            y += 28.0;
         }
 
-        dividers_.push_back(y + 3.0);
-        y += 11.0;
+        dividers_.push_back(y + 2.5);
+        y += 9.0;
 
-        // 6) Bottom glass action pills: Pause/Resume & Exit
+        // 6) Language segmented control (Auto | 中文 | EN)
+        addSegmentedRow(L"语言 / Language", L"Language / 语言", 27.0, 9.5, ItemKind::SegLang, {
+            {L"自动", L"Auto", ids_.langAuto, 0},
+            {L"中文", L"中文", ids_.langZh,   1},
+            {L"EN",   L"EN",   ids_.langEn,   2},
+        });
+
+        // 7) Bottom glass action pills: Pause/Resume & Exit
         const double btnGap = 8.0;
         const double btnW = (innerW - btnGap) * 0.5;
-        items_.push_back({innerX, y, btnW, 33.0, ItemKind::ActionBtn, ids_.togglePause, 0, true, false, L"暂停"});
-        items_.push_back({innerX + btnW + btnGap, y, btnW, 33.0, ItemKind::ActionBtn, ids_.exitApp, 1, true, true, L"退出"});
-        y += 33.0 + 13.0;
+        items_.push_back({innerX, y, btnW, 32.0, ItemKind::ActionBtn, ids_.togglePause, 0, true, false, L"暂停猫猫", L"Pause Cat"});
+        items_.push_back({innerX + btnW + btnGap, y, btnW, 32.0, ItemKind::ActionBtn, ids_.exitApp, 1, true, true, L"退出", L"Exit"});
+        y += 32.0 + 12.0;
 
         cardDipH_ = y - oy;
         totalDipW_ = CARD_W + SHADOW_PAD * 2.0;
@@ -705,21 +719,26 @@ private:
             return CreateFontW(
                 -static_cast<int>(std::lround(dipPt * dpi_)), 0, 0, 0, weight,
                 FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
         };
-        fontTitle_ = mkFont(13.5, FW_SEMIBOLD);
-        fontSec_   = mkFont(10.5, FW_SEMIBOLD);
+        // Use ONLY Microsoft YaHei UI's true native weights (FW_NORMAL=400 & FW_BOLD=700) to avoid
+        // GDI synthetic faux-bold smearing and uneven Chinese stroke widths!
+        fontTitle_ = mkFont(14.0, FW_BOLD);
+        fontSec_   = mkFont(11.0, FW_NORMAL);
         fontBody_  = mkFont(12.0, FW_NORMAL);
-        fontPill_  = mkFont(11.3, FW_MEDIUM);
-        fontPillB_ = mkFont(11.3, FW_SEMIBOLD);
-        fontSmall_ = mkFont(10.0, FW_MEDIUM);
+        fontPill_  = mkFont(11.5, FW_NORMAL);
+        fontPillB_ = mkFont(11.5, FW_BOLD);
+        fontCoatE_ = mkFont(10.5, FW_NORMAL);
+        fontCoatEB_= mkFont(10.5, FW_BOLD);
+        fontSmall_ = mkFont(10.5, FW_NORMAL);
         return true;
     }
 
     void releaseSurfaceBuffers() {
         auto delFont = [](HFONT& f) { if (f) { DeleteObject(f); f = nullptr; } };
         delFont(fontTitle_); delFont(fontSec_); delFont(fontBody_);
-        delFont(fontPill_);  delFont(fontPillB_); delFont(fontSmall_);
+        delFont(fontPill_);  delFont(fontPillB_);
+        delFont(fontCoatE_); delFont(fontCoatEB_); delFont(fontSmall_);
         if (mainDC_) {
             if (oldMainBmp_) SelectObject(mainDC_, oldMainBmp_);
             DeleteDC(mainDC_);
@@ -759,7 +778,9 @@ private:
         c.closePath();
     }
 
-    // Crisp anti-aliased GDI text composited via grayscale coverage mask onto our premul BGRA glass canvas.
+    // Native Windows ClearType text rendered directly onto the actual opaque frosted-glass background
+    // so ClearType applies exact gamma-corrected RGB subpixel hinting with uniform stroke weights,
+    // then blended back with `col.a` while preserving 0xFF layered-window alpha.
     void drawTextAA(const wchar_t* text, double dipX, double dipY, double dipW, double dipH,
                     HFONT font, RGBA col, UINT alignFlags) {
         if (!text || !text[0] || !textDC_ || !textBits_ || !mainBits_) return;
@@ -769,13 +790,18 @@ private:
         int ry1 = std::clamp(static_cast<int>(std::ceil((dipY + dipH) * dpi_)) + 2, 0, physH_);
         if (rx1 <= rx0 || ry1 <= ry0) return;
 
+        // Copy the exact opaque frosted-glass background patch into textBits_ so ClearType blends against real pixels
         for (int y = ry0; y < ry1; ++y) {
-            std::memset(textBits_ + static_cast<size_t>(y) * physW_ + rx0, 0, static_cast<size_t>(rx1 - rx0) * 4);
+            const uint32_t* srcRow = mainBits_ + static_cast<size_t>(y) * physW_;
+            uint32_t* dstRow = textBits_ + static_cast<size_t>(y) * physW_;
+            for (int x = rx0; x < rx1; ++x) {
+                dstRow[x] = srcRow[x] & 0x00FFFFFFu;
+            }
         }
 
         HGDIOBJ oldF = SelectObject(textDC_, font);
         SetBkMode(textDC_, TRANSPARENT);
-        SetTextColor(textDC_, RGB(255, 255, 255));
+        SetTextColor(textDC_, RGB(col.r, col.g, col.b));
         RECT rc{
             static_cast<LONG>(std::lround(dipX * dpi_)),
             static_cast<LONG>(std::lround(dipY * dpi_)),
@@ -784,25 +810,25 @@ private:
         };
         DrawTextW(textDC_, text, -1, &rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | alignFlags);
         SelectObject(textDC_, oldF);
+        GdiFlush();
 
+        const uint32_t a = col.a;
+        const uint32_t inv = 255u - a;
         for (int y = ry0; y < ry1; ++y) {
             uint32_t* dstRow = mainBits_ + static_cast<size_t>(y) * physW_;
-            const uint32_t* srcRow = textBits_ + static_cast<size_t>(y) * physW_;
+            const uint32_t* txtRow = textBits_ + static_cast<size_t>(y) * physW_;
             for (int x = rx0; x < rx1; ++x) {
-                uint32_t cov = (srcRow[x] >> 8) & 0xFFu;
-                if (cov == 0) continue;
-                uint32_t sa = (cov * col.a + 127u) / 255u;
-                if (sa == 0) continue;
-                uint32_t sr = (col.r * sa + 127u) / 255u;
-                uint32_t sg = (col.g * sa + 127u) / 255u;
-                uint32_t sb = (col.b * sa + 127u) / 255u;
-                uint32_t dst = dstRow[x];
-                uint32_t inv = 255u - sa;
-                uint32_t oa = std::min(255u, sa + (((dst >> 24) & 255u) * inv + 127u) / 255u);
-                uint32_t or_ = std::min(255u, sr + (((dst >> 16) & 255u) * inv + 127u) / 255u);
-                uint32_t og = std::min(255u, sg + (((dst >> 8) & 255u) * inv + 127u) / 255u);
-                uint32_t ob = std::min(255u, sb + ((dst & 255u) * inv + 127u) / 255u);
-                dstRow[x] = (oa << 24) | (or_ << 16) | (og << 8) | ob;
+                uint32_t orig = dstRow[x];
+                if ((orig >> 24) < 255u) continue; // safety: never alter semi-transparent card outer border
+                uint32_t txt = txtRow[x];
+                if (a >= 255u) {
+                    dstRow[x] = 0xFF000000u | (txt & 0x00FFFFFFu);
+                } else {
+                    uint32_t r = (((txt >> 16) & 255u) * a + ((orig >> 16) & 255u) * inv + 127u) / 255u;
+                    uint32_t g = (((txt >> 8)  & 255u) * a + ((orig >> 8)  & 255u) * inv + 127u) / 255u;
+                    uint32_t b = ((txt         & 255u) * a + (orig         & 255u) * inv + 127u) / 255u;
+                    dstRow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
             }
         }
     }
@@ -814,6 +840,7 @@ private:
             case ItemKind::SegCursor: return st.cursorStyle == it.val;
             case ItemKind::SegYarn:   return st.yarnMode == it.val;
             case ItemKind::SegFps:    return st.fpsCap == it.val;
+            case ItemKind::SegLang:   return st.langMode == it.val;
             case ItemKind::Toggle:
                 switch (it.val) {
                     case 0: return st.autoPauseFs;
@@ -1011,9 +1038,12 @@ private:
             canvas_.fill();
 
             // Status pill on top-right
-            const wchar_t* stTxt = st.userPaused ? L"已暂停" : (st.autoPaused ? L"全屏静默" : L"运行中");
+            const bool en = st.isEnglish;
+            const wchar_t* stTxt = st.userPaused ? (en ? L"Paused" : L"已暂停")
+                                 : st.autoPaused ? (en ? L"Silent" : L"全屏静默")
+                                                 : (en ? L"Active" : L"运行中");
             RGBA dotCol = (st.userPaused || st.autoPaused) ? RGBA::fromHex(0xFF9F0A) : RGBA::fromHex(0x30D158);
-            double pw = (st.autoPaused ? 68.0 : 56.0);
+            double pw = en ? (st.userPaused ? 60.0 : 56.0) : (st.autoPaused ? 68.0 : 56.0);
             double px = cx + cw - PAD_X - pw;
             double py = headerBarY_ + 2.0;
             traceRoundRect(canvas_, px, py, pw, 19.0, 9.5);
@@ -1022,7 +1052,7 @@ private:
             canvas_.setFillStyle(dotCol);
             canvas_.beginPath(); canvas_.arc(px + 9.5, py + 9.5, 3.0, 0.0, TAU); canvas_.fill();
             drawTextAA(stTxt, px + 15.0, py, pw - 19.0, 19.0, fontSmall_, colTextMuted, DT_CENTER);
-            drawTextAA(L"猫猫光标", cx + PAD_X + 26.0, headerBarY_, 120.0, 23.0, fontTitle_, colTextMain, DT_LEFT);
+            drawTextAA(en ? L"CatCursor" : L"猫猫光标", cx + PAD_X + 26.0, headerBarY_, 130.0, 23.0, fontTitle_, colTextMain, DT_LEFT);
         }
 
         // 5) Segmented control background tracks
@@ -1037,7 +1067,7 @@ private:
 
         // 6) Section labels
         for (const auto& hd : headers_) {
-            drawTextAA(hd.label, hd.x, hd.y, 160.0, 15.0, fontSec_, colTextMuted, DT_LEFT);
+            drawTextAA(st.isEnglish ? hd.labelEn : hd.labelZh, hd.x, hd.y, 180.0, 15.0, fontSec_, colTextMuted, DT_LEFT);
         }
 
         // 7) Hairline glass dividers
@@ -1059,16 +1089,18 @@ private:
             bool hovered = (i == hoverIdx_);
             bool pressed = (i == pressedIdx_);
             bool sel = isItemSelected(it, st);
+            const wchar_t* lbl = st.isEnglish ? it.labelEn : it.labelZh;
 
             if (it.kind == ItemKind::SegCoat || it.kind == ItemKind::SegSize ||
-                it.kind == ItemKind::SegCursor || it.kind == ItemKind::SegYarn || it.kind == ItemKind::SegFps) {
-                const double pillR = it.h * 0.5; // Apple macOS 26 / iOS 26 true Liquid Glass full capsule!
+                it.kind == ItemKind::SegCursor || it.kind == ItemKind::SegYarn ||
+                it.kind == ItemKind::SegFps || it.kind == ItemKind::SegLang) {
+                const double pillR = it.h * 0.5; // Full capsule segmented pill
                 if (sel) {
                     // Soft elevated drop shadow under the active floating glass lens
                     traceRoundRect(canvas_, it.x, it.y + 1.1, it.w, it.h, pillR);
                     canvas_.setFillStyle(RGBA::fromFloatAlpha(0, 0, 0, darkTheme_ ? 0.22 : 0.085));
                     canvas_.fill();
-                    // Seamless translucent Apple Liquid Glass active capsule
+                    // Seamless translucent active capsule
                     traceRoundRect(canvas_, it.x, it.y, it.w, it.h, pillR);
                     canvas_.setFillStyle(colSelPill);
                     canvas_.fill();
@@ -1090,11 +1122,18 @@ private:
                 RGBA txtCol = sel ? colTextMain : colTextMuted;
                 if (hovered && !sel) txtCol = colTextMain;
                 if (it.kind == ItemKind::SegCoat) {
-                    // Coat swatch dot + compact 2-char label optically dead-centered as a tight pair
-                    drawCoatDot(canvas_, it.x + 17.5, it.y + it.h * 0.5, it.val);
-                    drawTextAA(it.label, it.x + 26.2, it.y, it.w - 27.5, it.h, sel ? fontPillB_ : fontPill_, txtCol, DT_LEFT);
+                    if (st.isEnglish) {
+                        drawCoatDot(canvas_, it.x + 9.8, it.y + it.h * 0.5, it.val);
+                        drawTextAA(lbl, it.x + 15.6, it.y, it.w - 19.0, it.h, sel ? fontCoatEB_ : fontCoatE_, txtCol, DT_CENTER);
+                    } else {
+                        drawCoatDot(canvas_, it.x + 18.5, it.y + it.h * 0.5, it.val);
+                        drawTextAA(lbl, it.x + 27.2, it.y, it.w - 28.5, it.h, sel ? fontPillB_ : fontPill_, txtCol, DT_LEFT);
+                    }
                 } else {
-                    drawTextAA(it.label, it.x + 3.0, it.y, it.w - 6.0, it.h, sel ? fontPillB_ : fontPill_, txtCol, DT_CENTER);
+                    HFONT pf = (st.isEnglish && it.kind == ItemKind::SegYarn && it.val == 1)
+                                   ? (sel ? fontCoatEB_ : fontCoatE_)
+                                   : (sel ? fontPillB_ : fontPill_);
+                    drawTextAA(lbl, it.x + 3.0, it.y, it.w - 6.0, it.h, pf, txtCol, DT_CENTER);
                 }
             } else if (it.kind == ItemKind::Toggle) {
                 if (hovered || pressed) {
@@ -1102,9 +1141,9 @@ private:
                     canvas_.setFillStyle(colHoverPill);
                     canvas_.fill();
                 }
-                drawTextAA(it.label, it.x + 6.0, it.y, it.w - 54.0, it.h, fontBody_, colTextMain, DT_LEFT);
+                drawTextAA(lbl, it.x + 6.0, it.y, it.w - 52.0, it.h, fontBody_, colTextMain, DT_LEFT);
 
-                // iOS/macOS Liquid Glass pill switch
+                // Smooth pill toggle switch
                 const double swW = 34.0, swH = 19.0;
                 const double swX = it.x + it.w - swW - 6.0;
                 const double swY = it.y + (it.h - swH) * 0.5;
@@ -1121,7 +1160,7 @@ private:
                 canvas_.setFillStyle(RGBA::fromHex(0xFFFFFF));
                 canvas_.beginPath(); canvas_.arc(knobX, knobY, knobR, 0.0, TAU); canvas_.fill();
             } else if (it.kind == ItemKind::ActionBtn) {
-                const double btnR = it.h * 0.5; // Full Apple Liquid Glass capsule button
+                const double btnR = it.h * 0.5; // Full capsule button
                 RGBA bg = it.destructive
                     ? (darkTheme_
                         ? (hovered ? RGBA::fromFloatAlpha(255, 76, 66, 0.30) : RGBA::fromFloatAlpha(255, 76, 66, 0.16))
@@ -1151,7 +1190,10 @@ private:
                 canvas_.setLineWidth(0.75);
                 canvas_.stroke();
 
-                const wchar_t* btnLabel = (it.val == 0) ? (st.userPaused ? L"恢复猫猫" : L"暂停猫猫") : it.label;
+                const wchar_t* btnLabel = (it.val == 0)
+                    ? (st.userPaused ? (st.isEnglish ? L"Resume Cat" : L"恢复猫猫")
+                                     : (st.isEnglish ? L"Pause Cat"  : L"暂停猫猫"))
+                    : lbl;
                 drawTextAA(btnLabel, it.x, it.y, it.w, it.h, fontPillB_, it.destructive ? colDangerTxt : colTextMain, DT_CENTER);
             }
         }
@@ -1205,7 +1247,8 @@ private:
     Canvas2D canvas_;
 
     HFONT fontTitle_ = nullptr, fontSec_ = nullptr, fontBody_ = nullptr;
-    HFONT fontPill_ = nullptr, fontPillB_ = nullptr, fontSmall_ = nullptr;
+    HFONT fontPill_ = nullptr, fontPillB_ = nullptr;
+    HFONT fontCoatE_ = nullptr, fontCoatEB_ = nullptr, fontSmall_ = nullptr;
 };
 
 } // namespace cat
