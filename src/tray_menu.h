@@ -29,7 +29,7 @@ public:
     struct State {
         int coat = 2;              // 0=Black, 1=Orange, 2=Calico, 3=Jianzhou
         int sizeVal = 78;          // 55, 78, 116
-        int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 2=CatnipStatic, 3=LaserDot
+        int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 2=CatnipStatic, 3=LaserDot, 4=Dot
         int yarnMode = 1;          // 0=Always, 1=HideOnFileDrag, 2=Disabled
         int fpsCap = 0;            // 0=Auto, 60, 30
         int langMode = 0;          // 0=Auto, 1=Zh, 2=En
@@ -50,7 +50,7 @@ public:
     struct CmdIds {
         UINT coatBlack, coatOrange, coatCalico, coatJianzhou;
         UINT sizeSmall, sizeMedium, sizeLarge;
-        UINT curCatnip, curCatnipStatic, curLaserDot, curNative;
+        UINT curCatnip, curCatnipStatic, curLaserDot, curDot, curNative;
         UINT yarnHideFile, yarnAlways, yarnOff;
         UINT fpsAuto, fps60, fps30;
         UINT langAuto, langZh, langEn;
@@ -769,6 +769,7 @@ private:
             case 2: // Cursor Style
                 wDip = isEnglish ? 206.0 : 192.0;
                 opts = {
+                    {ids_.curDot,          4, L"黑色圆点 (默认)",    L"Dot (Default)"},
                     {ids_.curCatnip,       0, L"绿色逗猫棒 (弹性)", L"Catnip Wand (Flex)"},
                     {ids_.curCatnipStatic, 2, L"绿色逗猫棒 (静态)", L"Catnip Wand (Static)"},
                     {ids_.curLaserDot,     3, L"小红点激光笔",      L"Red Laser Dot"},

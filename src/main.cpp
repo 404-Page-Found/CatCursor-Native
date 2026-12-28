@@ -58,6 +58,7 @@ constexpr UINT IDM_CUR_CATNIP        = 1030;
 constexpr UINT IDM_CUR_NATIVE        = 1031;
 constexpr UINT IDM_CUR_CATNIP_STATIC = 1032;
 constexpr UINT IDM_CUR_LASER_DOT     = 1033;
+constexpr UINT IDM_CUR_DOT           = 1034;
 constexpr UINT IDM_AUTO_FS           = 1035;
 constexpr UINT IDM_AUTOSTART         = 1036;
 constexpr UINT IDM_HIDE_CAPTURE      = 1037;
@@ -655,7 +656,7 @@ struct App {
     cat::CatCoat coat = cat::CatCoat::Calico;
     int sizeVal = 78; // 55, 78, 116
     int fpsCap = 0;   // 0 = auto (up to monitor Hz, adaptive 30Hz calm), 60, 30
-    cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
+    cat::CursorStyle cursorStyle = cat::CursorStyle::Dot;
     YarnMode yarnMode = YarnMode::HideOnFileDrag;
     LangMode langMode = LangMode::Auto;
     bool autoPauseFullscreen = true;
@@ -782,7 +783,7 @@ struct App {
             fpsCap = fc;
         }
         int cs = 0;
-        if (f >> cs && (cs >= 0 && cs <= 3)) {
+        if (f >> cs && (cs >= 0 && cs <= 4)) {
             cursorStyle = static_cast<cat::CursorStyle>(cs);
         }
         int af = 1;
@@ -852,7 +853,7 @@ struct App {
         DWORD v = 0;
         if (readDword(L"Size", v) && (v == 55 || v == 78 || v == 116)) { sizeVal = static_cast<int>(v); anyLoaded = true; }
         if (readDword(L"FpsCap", v) && (v == 0 || v == 30 || v == 60)) { fpsCap = static_cast<int>(v); anyLoaded = true; }
-        if (readDword(L"CursorStyle", v) && v <= 3) { cursorStyle = static_cast<cat::CursorStyle>(v); anyLoaded = true; }
+        if (readDword(L"CursorStyle", v) && v <= 4) { cursorStyle = static_cast<cat::CursorStyle>(v); anyLoaded = true; }
         if (readDword(L"AutoPauseFullscreen", v) && v <= 1) { autoPauseFullscreen = (v != 0); anyLoaded = true; }
         if (readDword(L"YarnMode", v) && v <= 2) { yarnMode = static_cast<YarnMode>(v); anyLoaded = true; }
         if (readDword(L"HideFromCapture", v) && v <= 1) { hideFromCapture = (v != 0); anyLoaded = true; }
@@ -1052,7 +1053,7 @@ struct App {
         return {
             IDM_COAT_BLACK, IDM_COAT_ORANGE, IDM_COAT_CALICO, IDM_COAT_JIANZHOU,
             IDM_SIZE_SMALL, IDM_SIZE_MEDIUM, IDM_SIZE_LARGE,
-            IDM_CUR_CATNIP, IDM_CUR_CATNIP_STATIC, IDM_CUR_LASER_DOT, IDM_CUR_NATIVE,
+            IDM_CUR_CATNIP, IDM_CUR_CATNIP_STATIC, IDM_CUR_LASER_DOT, IDM_CUR_DOT, IDM_CUR_NATIVE,
             IDM_YARN_HIDE_FILE, IDM_YARN_ALWAYS, IDM_YARN_OFF,
             IDM_FPS_AUTO, IDM_FPS_60, IDM_FPS_30,
             IDM_LANG_AUTO, IDM_LANG_ZH, IDM_LANG_EN,
@@ -1125,6 +1126,14 @@ struct App {
                 break;
             case IDM_CUR_LASER_DOT:
                 cursorStyle = cat::CursorStyle::LaserDot;
+                wandBx = wandBy = wandBvx = wandBvy = 0.0;
+                wandQx = wandQy = 0;
+                wandInited = false;
+                savePrefs();
+                if (!suspended && drawn) applyCursor(dragging, true);
+                break;
+            case IDM_CUR_DOT:
+                cursorStyle = cat::CursorStyle::Dot;
                 wandBx = wandBy = wandBvx = wandBvy = 0.0;
                 wandQx = wandQy = 0;
                 wandInited = false;

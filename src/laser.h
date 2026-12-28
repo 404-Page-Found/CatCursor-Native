@@ -13,7 +13,8 @@ enum class CursorStyle : int {
     CatnipWand       = 0, // 绿色逗猫棒（随鼠标移动弹性弯曲）
     SystemNative     = 1, // 保留系统原指针
     CatnipWandStatic = 2, // 绿色逗猫棒（静态零切换开销）
-    LaserDot         = 3  // 小红点激光笔（经典发光红点）
+    LaserDot         = 3, // 小红点激光笔（经典发光红点）
+    Dot              = 4  // 黑色贴纸圆点（默认）
 };
 
 // Pure Win32 + software AA cat cursor bank:
@@ -305,6 +306,25 @@ public:
         c.restore();
     }
 
+    // Compact black sticker dot with the same warm-white outline and soft shadow as the cat stickers (hotspot 16,16).
+    static void drawDot(Canvas2D& c, double ox, double oy, double unitScale) {
+        c.save();
+        c.translate(ox, oy);
+        c.scale(unitScale, unitScale);
+        constexpr double cx = 16.0, cy = 16.0;
+
+        c.setFillStyle(RGBA{0, 0, 0, 44});
+        c.beginPath(); c.arc(cx + 0.45, cy + 0.65, 5.8, 0.0, TAU); c.fill();
+
+        c.setFillStyle(RGBA::fromHex(0xF6F6F3));
+        c.beginPath(); c.arc(cx, cy, 5.4, 0.0, TAU); c.fill();
+
+        c.setFillStyle(RGBA::fromHex(0x141414));
+        c.beginPath(); c.arc(cx, cy, 3.5, 0.0, TAU); c.fill();
+
+        c.restore();
+    }
+
     // Flat-sticker directional window resize / move cursor (kind: 0=NWSE, 1=NESW, 2=WE, 3=NS, 4=ALL).
     // Hotspot is pixel-locked at exact center (16, 16) so 1px window borders are effortless to grab!
     static void drawResizeArrow(Canvas2D& c, double ox, double oy, double unitScale, int kind, bool laserRed) {
@@ -432,6 +452,11 @@ public:
                 cache().laserTmpl = createLaserTemplate(size);
             }
             tmpl = cache().laserTmpl;
+        } else if (style == CursorStyle::Dot) {
+            if (!cache().dotTmpl) {
+                cache().dotTmpl = createDotTemplate(size);
+            }
+            tmpl = cache().dotTmpl;
         } else {
             if (style == CursorStyle::CatnipWandStatic) {
                 qx = 0;
@@ -463,7 +488,7 @@ public:
         };
 
         bool ok = true;
-        if (fullSync || hidden || style == CursorStyle::CatnipWandStatic || style == CursorStyle::LaserDot) {
+        if (fullSync || hidden || style == CursorStyle::CatnipWandStatic || style == CursorStyle::LaserDot || style == CursorStyle::Dot) {
             ok = replaceIds(tmpl, NORMAL_CURSOR_IDS.data(), NORMAL_CURSOR_IDS.size());
             // Sync the 5 directional resize arrows on full sync (skip while hidden so resize arrows remain visible)
             if (ok && !hidden) {
@@ -491,6 +516,7 @@ public:
         auto& ca = cache();
         if (ca.hiddenTmpl) { DestroyIcon(ca.hiddenTmpl); ca.hiddenTmpl = nullptr; }
         if (ca.laserTmpl)  { DestroyIcon(ca.laserTmpl);  ca.laserTmpl  = nullptr; }
+        if (ca.dotTmpl)    { DestroyIcon(ca.dotTmpl);    ca.dotTmpl    = nullptr; }
         for (auto& h : ca.bendTmpl) {
             if (h) { DestroyIcon(h); h = nullptr; }
         }
@@ -507,6 +533,7 @@ private:
         int size = 0;
         HICON hiddenTmpl = nullptr;
         HICON laserTmpl = nullptr;
+        HICON dotTmpl = nullptr;
         std::array<HICON, QX_CNT * QY_CNT> bendTmpl{};
         std::array<std::array<HICON, 5>, 2> resizeTmpl{}; // [0=green wand, 1=red laser][NWSE,NESW,WE,NS,ALL]
     };
@@ -593,6 +620,12 @@ private:
     static HICON createLaserTemplate(int size) {
         return createBitmapCursor(size, false, 16.0, 16.0, [&](Canvas2D& c, double sc) {
             drawLaserDot(c, 0.0, 0.0, sc);
+        });
+    }
+
+    static HICON createDotTemplate(int size) {
+        return createBitmapCursor(size, false, 16.0, 16.0, [&](Canvas2D& c, double sc) {
+            drawDot(c, 0.0, 0.0, sc);
         });
     }
 

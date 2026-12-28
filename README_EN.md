@@ -31,7 +31,7 @@ Inspired by [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor
    - **Right-click tray icon**: Open the native Windows 11 Fluent cascading tray menu (uses real-time DWM Acrylic backdrop and native rounded corners on Windows 11, follows system dark/light theme automatically, with a clean frosted fallback on Windows 10/7; releases all buffers on close for **0 resident overhead & 0 MiB VRAM**):
      - **Cat Coat (submenu)**: **Black / Orange / Calico / Jianzhou** (default: Calico).
      - **Cat Size (submenu)**: **Small / Medium / Large**.
-     - **Cursor Style (submenu)**: `Catnip Wand (Flex)` (elastic green wand, default) / `Catnip Wand (Static)` (low-overhead wand) / `Red Laser Dot` / `Native Windows Cursor` (keeps system cursor; automatically shows matching sticker resize arrows on window borders).
+     - **Cursor Style (submenu)**: `Dot (Default)` (black sticker dot, default) / `Catnip Wand (Flex)` (elastic green wand) / `Catnip Wand (Static)` (low-overhead wand) / `Red Laser Dot` / `Native Windows Cursor` (keeps system cursor; automatically shows matching sticker resize arrows on window borders).
      - **Drag Yarn Ball (submenu)**: `Hide on File Drag` (default — hides the yarn ball during Explorer/desktop file drags while keeping the cursor visible and showing a cute front-paw push pose) / `Always Show` / `Off (Push Pose Only)` (no yarn ball on any drag, Stretch push animation only).
      - **Frame Rate Cap (submenu)**: `Auto (Adaptive)` (up to 120 Hz with CPU headroom) / `60 FPS` / `30 FPS`.
      - **Checkmark Toggles**:
